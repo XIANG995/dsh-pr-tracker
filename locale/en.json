@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "PR tracker",
+    "description": "Tracks GitCode PRs created by AI, including PR and pipeline status, review comments, and local fix sessions."
+  }
+}

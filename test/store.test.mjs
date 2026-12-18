@@ -1,0 +1,123 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { openStore } from '../lib/store.js';
+
+function sampleState() {
+  return {
+    authError: '',
+    updatedAt: '2026-12-17T10:00:00.000Z',
+    prs: [{
+      key: 'example/repo#261',
+      repo: 'example/repo',
+      owner: 'example',
+      repoName: 'repo',
+      number: 261,
+      title: 'feat: sample',
+      state: 'open',
+      author: 'test-user',
+      url: 'https://gitcode.com/example/repo/merge_requests/261',
+      headSha: 'abc123',
+      branch: 'feat-sample',
+      base: 'main',
+      cwd: 'D:\\work\\repo',
+      repoPath: 'D:\\work\\repo',
+      workspaceDir: 'D:\\work',
+      headRepo: 'fork-owner/repo',
+      headRepoUrl: 'https://gitcode.com/fork-owner/repo.git',
+      fix: {
+        worktreeDir: 'D:\\work\\.worktrees\\repo-pr261-fix',
+        branch: 'pr-fix-repo-261',
+        sessionId: 'session-1',
+        dirty: false,
+        stale: false,
+      },
+      createdAt: '2026-12-17T09:00:00.000Z',
+      recordedAt: '2026-12-17T09:00:00.000Z',
+      lastRefreshedAt: '2026-12-17T09:30:00.000Z',
+      error: '',
+      pipelineHint: '',
+      pipeline: {
+        status: 'failed',
+        updatedAt: '2026-12-17T09:30:00.000Z',
+        error: '',
+        runs: [
+          { id: 'run-1', runNumber: '163', name: 'ut', status: 'failed', headSha: 'abc123', branch: 'feat-sample', url: 'https://gitcode.com/example/actions/runs/run-1' },
+          { id: 'run-2', runNumber: '164', name: 'build', status: 'success', headSha: 'abc123', branch: 'feat-sample', url: 'https://gitcode.com/example/actions/runs/run-2' },
+        ],
+      },
+      comments: [
+        { id: 'c1', author: 'atomgit-bot', body: 'fix this', path: 'src/a.ts', line: '12', type: 'diff_comment', resolved: false, isAi: true, isReview: true, severity: 'P2', decision: 'needs-fix', manualDecision: false, isNew: true, fileUrl: 'https://example/a', commentUrl: 'https://example/c1', suggestion: 'rename' },
+        { id: 'c2', author: 'atomgit-bot', body: 'ok', path: '', line: '', type: 'discussion', resolved: true, isAi: true, isReview: false, decision: 'ignored', manualDecision: true, isNew: false, fileUrl: '', commentUrl: '' },
+      ],
+      analysis: {
+        status: 'done',
+        fingerprint: 'fp-1',
+        summary: '两处需要处理',
+        sessionId: 'session-1',
+        startedAt: '2026-12-17T09:31:00.000Z',
+        finishedAt: '2026-12-17T09:32:00.000Z',
+        error: '',
+        worktreeDir: 'D:\\work\\.worktrees\\repo-pr261-analysis',
+        sourceCommit: 'abc123',
+        usedLatest: false,
+        items: [{ commentId: 'c1', verdict: 'needs-fix', reason: '确实未重命名', suggestion: '改名为 b' }],
+      },
+      notify: {
+        pipeline: { fingerprint: 'p-fp', sentAt: '2026-12-17T09:33:00.000Z', messageId: 'om_1', chatId: 'oc_1', error: '', lastAttemptAt: '2026-12-17T09:33:00.000Z' },
+        review: { fingerprint: '', sentAt: '', messageId: '', chatId: '', error: 'failed', lastAttemptAt: '2026-12-17T09:34:00.000Z' },
+      },
+    }],
+  };
+}
+
+test('SQLite store persists and restores full PR state', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-pr-store-'));
+  const dbPath = path.join(dir, 'pr-tracker.db');
+  const input = sampleState();
+  const store = openStore(dbPath);
+  store.saveState(input);
+  assert.equal(store.count('prs'), 1);
+  assert.equal(store.count('pipeline_runs'), 2);
+  assert.equal(store.count('comments'), 2);
+  assert.equal(store.count('analysis_items'), 1);
+  assert.equal(store.count('notifications'), 2);
+  const loaded = store.loadState();
+  assert.equal(loaded.authError, '');
+  assert.equal(loaded.updatedAt, input.updatedAt);
+  assert.deepEqual(loaded.prs[0].pipeline.runs, input.prs[0].pipeline.runs);
+  assert.deepEqual(loaded.prs[0].comments, input.prs[0].comments);
+  assert.deepEqual(loaded.prs[0].analysis, input.prs[0].analysis);
+  assert.deepEqual(loaded.prs[0].notify, input.prs[0].notify);
+  assert.equal(loaded.prs[0].title, 'feat: sample');
+  assert.equal(loaded.prs[0].headSha, 'abc123');
+  assert.equal(loaded.prs[0].workspaceDir, input.prs[0].workspaceDir);
+  assert.equal(loaded.prs[0].headRepo, input.prs[0].headRepo);
+  assert.equal(loaded.prs[0].headRepoUrl, input.prs[0].headRepoUrl);
+  assert.equal(loaded.prs[0].fix.worktreeDir, input.prs[0].fix.worktreeDir);
+  assert.equal(loaded.prs[0].fix.branch, input.prs[0].fix.branch);
+  store.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('SQLite store keeps data after reopening and supports replacement', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-pr-store-'));
+  const dbPath = path.join(dir, 'pr-tracker.db');
+  const first = openStore(dbPath);
+  first.saveState(sampleState());
+  first.close();
+  const second = openStore(dbPath);
+  assert.equal(second.loadState().prs.length, 1);
+  const next = { prs: [], authError: '', updatedAt: '2026-12-17T11:00:00.000Z' };
+  second.saveState(next);
+  assert.equal(second.count('prs'), 0);
+  assert.equal(second.count('pipeline_runs'), 0);
+  assert.equal(second.count('comments'), 0);
+  assert.equal(second.loadState().updatedAt, next.updatedAt);
+  second.setMeta('jsonMigrationDone', '1');
+  assert.equal(second.getMeta('jsonMigrationDone'), '1');
+  second.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});

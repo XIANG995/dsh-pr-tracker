@@ -1,0 +1,19 @@
+- insert:
+    - id: dsh-pr-tracker
+      name: dsh-pr-tracker
+      config:
+        localRepoRoot: ''
+        localPathTemplates:
+          - '{baseDir}/{repoName}'
+        pollIntervalSeconds: 60
+        autoAnalysis: true
+        analysisTimeoutSeconds: 600
+        analysisModel: ''
+        installDependencies: on-demand
+        feishu:
+          enabled: true
+          recipient: current-user
+          identity: bot
+          notifyPipeline: true
+          notifyReview: true
+          maxItems: 5

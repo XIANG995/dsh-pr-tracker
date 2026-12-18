@@ -1,0 +1,10 @@
+# Local runtime data: SQLite database, comment cache, local config overrides
+data/
+
+# Dependencies and local build artifacts
+node_modules/
+*.log
+
+# OS metadata
+.DS_Store
+Thumbs.db

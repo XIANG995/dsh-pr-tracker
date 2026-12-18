@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "PR 追踪",
+    "description": "追踪 AI 创建的 GitCode PR 状态、流水线与检视意见，并可按需启动本地修复会话。"
+  }
+}
