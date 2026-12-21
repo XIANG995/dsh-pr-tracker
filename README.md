@@ -12,9 +12,9 @@
 
 ```mermaid
 flowchart TD
-    A["在 DSH 中执行<br/>gitcode pr create ..."] --> B["监听工具结果<br/>识别 PR 链接或 --json 中的 number"]
+    A["在 DSH 中执行<br/>gitcode pr create ..."] --> B["监听工具结果和本地 Session 事件<br/>识别 PR 链接或 --json 中的 number"]
     M["列表页粘贴 PR 链接<br/>或输入 owner/repo#编号"] --> N["点击“手动添加”"]
-    O["在其他窗口或网页创建 PR"] --> D["轮询发现当前账号的新 PR<br/>扫描已跟踪仓库最近 30 个 open PR"]
+    O["在其他窗口或网页创建 PR"] --> D["轮询发现当前账号的新 PR<br/>扫描已跟踪仓库及本地根目录下各仓库最近 30 个 open PR"]
     B --> P["登记到 PR 列表<br/>初始状态：开启"]
     D --> P
     N --> P
@@ -88,7 +88,7 @@ sequenceDiagram
 
 ## 2. 这个工具能做什么
 
-- **自动发现 PR**：在 DSH 中执行 `gitcode pr create` 成功后立即登记；其他窗口或网页创建的 PR，也会在轮询已跟踪仓库最近 30 个 open PR 时按当前 GitCode 登录账号自动补录。支持普通输出和 `--json` 输出（JSON 中 `html_url` 为空也能识别 `number` 字段）。
+- **自动发现 PR**：在 DSH 中执行 `gitcode pr create` 成功后立即登记。主监听使用 `tools/result`，同时监听 DSH 已提交的本地 `session/event` 工具调用/结果并按 callId 去重；即使插件在工具调用后、结果到达前重载，也能通过 `sourceEventSeqs` 找回原始命令。其他窗口或网页创建的 PR，由远端轮询按当前 GitCode 登录账号兜底补录。轮询范围包括已跟踪仓库、已注册 workspace 和 `localRepoRoot` 的直接子目录中具有 GitCode remote 的仓库，每仓检查最近 30 个 open PR；fork 工作流优先使用 `upstream` 主仓。只自动补录 open PR，不导入已合入或已关闭的历史 PR。支持普通输出和 `--json` 输出（JSON 中 `html_url` 为空也能识别 `number` 字段）。本地监听诊断写入 `data/listener.jsonl`。
 - **手动添加 PR**：粘贴 PR 链接或输入 `owner/repo#编号`，立即刷新并加入列表。
 - **定时刷新**：
   - PR 状态（开启 / 已合入 / 已关闭）
@@ -137,7 +137,15 @@ sequenceDiagram
 
 ### 3.2 安装插件
 
-在 DeepSeek Harness 中通过 `plugin_manager` 安装本地包：
+先在插件目录安装依赖并构建（要求 Node.js 22.13 或更高版本）：
+
+```powershell
+cd <dsh-pr-tracker 插件目录>
+npm ci
+npm run build
+```
+
+构建产物位于 `dist/`。随后在 DeepSeek Harness 中通过 `plugin_manager` 安装本地包：
 
 ```text
 action = install_bundle
@@ -155,6 +163,7 @@ target = <dsh-pr-tracker 插件目录>
    ```
 
    或者粘贴 PR 链接手动添加。
+
 2. 打开左侧栏 **“PR 追踪”**。
 3. 点击某条 PR 查看详情：流水线、Agent 修复建议、AI 检视意见。
 4. 需要修复时，勾选/标记“需修改”，点击 **“AI 修复所选（不提交）”**。
@@ -223,13 +232,13 @@ target = <dsh-pr-tracker 插件目录>
 
 ### 5.2 修复判定状态
 
-| 判定 | 含义 |
-| --- | --- |
-| 需修复 | Agent 结合当前代码判断仍需要修复 |
-| 无需修复 | 当前代码已经修复，或该意见不适用 |
-| 待确认 | Agent 无法确定是否需要修复 |
-| 已解决 | GitCode 平台上已标记为已解决，不再标记为需修改 |
-| 待分析 | 尚未完成 Agent 分析 |
+| 判定     | 含义                                           |
+| -------- | ---------------------------------------------- |
+| 需修复   | Agent 结合当前代码判断仍需要修复               |
+| 无需修复 | 当前代码已经修复，或该意见不适用               |
+| 待确认   | Agent 无法确定是否需要修复                     |
+| 已解决   | GitCode 平台上已标记为已解决，不再标记为需修改 |
+| 待分析   | 尚未完成 Agent 分析                            |
 
 ### 5.3 手动标记与自动分析的优先级
 
@@ -268,11 +277,11 @@ flowchart LR
 
 ### 6.2 依赖安装
 
-| `installDependencies` | 行为 |
-| --- | --- |
-| `on-demand`（默认） | 创建 fix worktree 时不安装依赖；Agent 若确需构建/测试/类型检查，在 fix worktree 内按检测到的包管理器和 lockfile 安装 |
-| `before-fix` | 创建或复用 fix worktree 后、发送修复指令前，插件按 lockfile 自动安装依赖；安装失败时仍发送修复指令并提示 |
-| `never` | 不安装依赖，提示词要求 Agent 不安装依赖，仅做静态修复 |
+| `installDependencies` | 行为                                                                                                                 |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `on-demand`（默认）   | 创建 fix worktree 时不安装依赖；Agent 若确需构建/测试/类型检查，在 fix worktree 内按检测到的包管理器和 lockfile 安装 |
+| `before-fix`          | 创建或复用 fix worktree 后、发送修复指令前，插件按 lockfile 自动安装依赖；安装失败时仍发送修复指令并提示             |
+| `never`               | 不安装依赖，提示词要求 Agent 不安装依赖，仅做静态修复                                                                |
 
 依赖安装会按以下顺序检测：
 
@@ -288,14 +297,14 @@ analysis worktree 不安装依赖，也不执行构建/测试。不复制或链�
 
 ## 7. 飞书通知规则
 
-| 事件 | 是否发送 | 说明 |
-| --- | --- | --- |
-| 流水线失败 | 发送 | 单独发送流水线失败卡片，包含失败任务和 Actions 链接 |
-| 流水线成功 / 取消 / 运行中 | 不发送 | 按设计不打扰 |
-| Agent 分析完成且“需修改”数量 > 0 | 发送 | 单独发送检视意见卡片，包含意见位置、文件链接、建议 |
-| “需修改”数量为 0 | 不发送 | 没有需要处理的问题 |
-| 同一失败任务集合 / 同一需修改意见集合 | 不重复发送 | 通过指纹去重 |
-| 发送失败 | 记录错误 | 约 5 分钟后重试，详情页可查看错误 |
+| 事件                                  | 是否发送   | 说明                                                |
+| ------------------------------------- | ---------- | --------------------------------------------------- |
+| 流水线失败                            | 发送       | 单独发送流水线失败卡片，包含失败任务和 Actions 链接 |
+| 流水线成功 / 取消 / 运行中            | 不发送     | 按设计不打扰                                        |
+| Agent 分析完成且“需修改”数量 > 0      | 发送       | 单独发送检视意见卡片，包含意见位置、文件链接、建议  |
+| “需修改”数量为 0                      | 不发送     | 没有需要处理的问题                                  |
+| 同一失败任务集合 / 同一需修改意见集合 | 不重复发送 | 通过指纹去重                                        |
+| 发送失败                              | 记录错误   | 约 5 分钟后重试，详情页可查看错误                   |
 
 通知默认发给 **当前 `lark-cli` 登录的飞书用户**，使用 `bot` 身份私聊发送。
 
@@ -314,24 +323,24 @@ analysis worktree 不安装依赖，也不执行构建/测试。不复制或链�
 
 更多配置在插件包 `cordis.patch.yml` 中：
 
-| 配置项 | 默认值 | 说明 |
-| --- | --- | --- |
-| `localRepoRoot` | 空 | 本地仓库根目录（绝对路径）；必填，未配置时插件不可用 |
-| `localPathTemplates` | `["{baseDir}/{repoName}"]` | 目录模板，每行一个；支持 `{baseDir}`、`{owner}`、`{repoName}`、`{repo}` |
-| `pollIntervalSeconds` | `60` | 定时刷新间隔（秒），范围 10–3600 |
-| `autoAnalysis` | `true` | 拉取评论后是否自动启动 Agent 分析 |
-| `analysisTimeoutSeconds` | `600` | Agent 分析超时（秒），范围 30–3600 |
-| `analysisModel` | 空 | 可选，后台分析会话使用的模型，格式 `provider/model`；为空时使用当前 DSH 会话默认模型，不影响默认模型设置 |
-| `installDependencies` | `on-demand` | 修复 worktree 的依赖安装策略：`on-demand`（按需）、`before-fix`（修复前安装）、`never`（不安装） |
-| `feishu.enabled` | `false` | 是否启用飞书通知（插件配置中可开启） |
-| `feishu.recipient` | `current-user` | 接收人；`current-user` 表示动态获取当前 lark-cli 用户 |
-| `feishu.userId` | 空 | 可选，固定接收人 `open_id`（`ou_...`） |
-| `feishu.identity` | `bot` | 发送身份：`bot` 或 `user` |
-| `feishu.notifyPipeline` | `true` | 是否发送流水线失败通知 |
-| `feishu.notifyReview` | `true` | 是否发送检视意见需修改通知 |
-| `feishu.maxItems` | `5` | 卡片最多展示的失败任务/意见条数（1–20） |
-| `feishu.larkCliPath` | 空 | 可选，手动指定 `lark-cli` 路径 |
-| `feishu.timeoutMs` | `30000` | `lark-cli` 调用超时（毫秒），范围 3000–120000 |
+| 配置项                   | 默认值                     | 说明                                                                                                     |
+| ------------------------ | -------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `localRepoRoot`          | 空                         | 本地仓库根目录（绝对路径）；必填，未配置时插件不可用                                                     |
+| `localPathTemplates`     | `["{baseDir}/{repoName}"]` | 目录模板，每行一个；支持 `{baseDir}`、`{owner}`、`{repoName}`、`{repo}`                                  |
+| `pollIntervalSeconds`    | `60`                       | 定时刷新间隔（秒），范围 10–3600                                                                         |
+| `autoAnalysis`           | `true`                     | 拉取评论后是否自动启动 Agent 分析                                                                        |
+| `analysisTimeoutSeconds` | `600`                      | Agent 分析超时（秒），范围 30–3600                                                                       |
+| `analysisModel`          | 空                         | 可选，后台分析会话使用的模型，格式 `provider/model`；为空时使用当前 DSH 会话默认模型，不影响默认模型设置 |
+| `installDependencies`    | `on-demand`                | 修复 worktree 的依赖安装策略：`on-demand`（按需）、`before-fix`（修复前安装）、`never`（不安装）         |
+| `feishu.enabled`         | `false`                    | 是否启用飞书通知（插件配置中可开启）                                                                     |
+| `feishu.recipient`       | `current-user`             | 接收人；`current-user` 表示动态获取当前 lark-cli 用户                                                    |
+| `feishu.userId`          | 空                         | 可选，固定接收人 `open_id`（`ou_...`）                                                                   |
+| `feishu.identity`        | `bot`                      | 发送身份：`bot` 或 `user`                                                                                |
+| `feishu.notifyPipeline`  | `true`                     | 是否发送流水线失败通知                                                                                   |
+| `feishu.notifyReview`    | `true`                     | 是否发送检视意见需修改通知                                                                               |
+| `feishu.maxItems`        | `5`                        | 卡片最多展示的失败任务/意见条数（1–20）                                                                  |
+| `feishu.larkCliPath`     | 空                         | 可选，手动指定 `lark-cli` 路径                                                                           |
+| `feishu.timeoutMs`       | `30000`                    | `lark-cli` 调用超时（毫秒），范围 3000–120000                                                            |
 
 目录查找顺序：
 
@@ -357,9 +366,9 @@ localPathTemplates 逐个展开并校验
 ### Q1：我刚创建了 PR，列表里没有？
 
 1. 先点击列表页“刷新”，或等待一个轮询周期（默认 60 秒）。
-2. 在 DSH 中通过 `gitcode pr create` 创建时会立即监听；使用 `--json` 时会解析输出中的 `number` 字段。
-3. 在其他窗口或网页创建时，插件会轮询已跟踪仓库最近 30 个 open PR，只自动补录当前 GitCode 登录账号创建的 PR。
-4. 全新仓库的首个 PR、超出最近 30 个范围的旧 PR，或属于其他账号的 PR，需要复制链接在列表页“手动添加”。
+2. 在 DSH 中通过 `gitcode pr create` 创建时会通过工具结果及本地 Session 事件监听；使用 `--json` 时会解析输出中的 `number` 字段。若仍未显示，查看 `data/listener.jsonl` 中的 `received`、`parsed`、`recorded` 或 `error` 记录。
+3. 在其他窗口或网页创建时，插件会扫描已跟踪仓库、已注册 workspace 及本地根目录直接子目录中的 GitCode 仓库，每仓检查最近 30 个 open PR，只自动补录当前 GitCode 登录账号创建的 open PR。
+4. 如果 PR 所属仓库不在上述本地范围内、超出最近 30 个或上述时间范围，或属于其他账号，需要复制链接在列表页“手动添加”。
 
 ### Q2：PR 状态 / 流水线不更新？
 
@@ -418,14 +427,22 @@ analysis worktree 只读、可重建；fix worktree 保留未提交修改。插�
 ```text
 dsh-pr-tracker/
 ├─ data/
-│  ├─ pr-tracker.db                      # 主存储：SQLite 数据库（PR、流水线、意见、分析、通知）
+│  ├─ pr-tracker.db                      # 主存储：SQLite 数据库（tracker_state 单表单文档）
 │  └─ config.json                        # 列表页“配置”保存的覆盖配置（首次保存后生成）
-└─ lib/core.js / store.js / index.js / client.js    # 核心逻辑、SQLite 存储层、宿主插件、Web 面板
+├─ src/
+│  ├─ server.ts                          # DSH 生命周期、路由、轮询与 Agent 编排
+│  ├─ core.ts / schema.ts                # 领域规则、zod 数据结构
+│  ├─ store.ts                           # SQLite 存储、旧关系表迁移
+│  ├─ client.tsx / ui/                   # React Query + React Hook Form 面板
+│  └─ assets.d.ts                        # CSS / SVG 资源类型声明
+├─ test/                                 # node:test 测试（领域规则、存储、迁移）
+├─ dist/                                 # npm run build 生成的宿主与面板入口
+└─ package.json / tsconfig.*.json / vite.config.js
 ```
 
 运行时会在对应 DSH workspace 下使用 `.worktrees/<repo>-pr<N>-analysis` 与 `.worktrees/<repo>-pr<N>-fix`。
 
-> 主存储为 `pr-tracker.db`。旧版本留下的 `state.json` 和单 PR 评论 JSON 文件只在首次升级时读取并一次性迁移进数据库，迁移成功后自动删除，之后不再生成 JSON 数据文件。配置仍保存在 `config.json` / `cordis.patch.yml` 中，不写入数据库。
+> 主存储为 `pr-tracker.db`。首次打开旧版数据库时，会先在同目录生成 `*.pre-json-*.bak` 备份，再把旧关系表一次性迁移到 `tracker_state` 中的单份 JSON 文档；旧表保留但不再读写。旧版本留下的 `state.json` 和单 PR 评论 JSON 文件只在首次升级时读取并一次性迁移进数据库，迁移成功后自动删除，之后不再生成 JSON 数据文件。配置仍保存在 `config.json` / `cordis.patch.yml` 中，不写入数据库。
 
 ---
 
@@ -433,12 +450,10 @@ dsh-pr-tracker/
 
 ```powershell
 cd <dsh-pr-tracker 插件目录>
-node --check index.js
-node --check client.js
-node --check lib/core.js
-node --check lib/store.js
-node test\core.test.mjs
-node test\store.test.mjs
+npm ci
+npm run check
+npm run build
+npm test
 ```
 
-测试覆盖 PR 输出解析（含 `--json`）、PR/流水线/评论归一化、AI 意见过滤与判定、修复指令生成、飞书卡片与通知指纹、目录模板和本地路径等。
+`npm run check` 执行服务端与客户端 TypeScript 类型检查；`npm run build` 生成 `dist/`；`npm test` 运行全部测试。测试覆盖 PR 输出解析（含 `--json`）、PR/流水线/评论归一化、AI 意见过滤与判定、修复指令生成、飞书卡片与通知指纹、目录模板和本地路径，以及 SQLite 存储与旧关系表迁移。

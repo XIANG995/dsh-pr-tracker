@@ -103,8 +103,8 @@ lark-cli auth status
 
 进入**权限管理**，添加机器人发送消息所需权限：
 
-| 权限标识 | 用途 |
-| --- | --- |
+| 权限标识                 | 用途                                                     |
+| ------------------------ | -------------------------------------------------------- |
 | `im:message:send_as_bot` | 以应用（机器人）身份发送消息，插件发送通知卡片需要该权限 |
 
 说明：
@@ -212,10 +212,10 @@ lark-cli im +messages-send --as bot --user-id <当前用户 open_id> --text "hel
 ```yaml
 feishu:
   enabled: true
-  recipient: current-user   # 默认值：通知当前 lark-cli 登录用户
-  identity: bot             # 默认值：以机器人身份发送
-  notifyPipeline: true      # 流水线失败时通知
-  notifyReview: true        # 存在需修改检视意见时通知
+  recipient: current-user # 默认值：通知当前 lark-cli 登录用户
+  identity: bot # 默认值：以机器人身份发送
+  notifyPipeline: true # 流水线失败时通知
+  notifyReview: true # 存在需修改检视意见时通知
   maxItems: 5
 ```
 
@@ -243,12 +243,12 @@ feishu:
 
 ## 8. 命令速查
 
-| 操作 | 命令 |
-| --- | --- |
-| 查看版本 | `lark-cli --version` |
-| 一键创建新应用 | `lark-cli config init --new --brand feishu` |
-| 绑定已有应用 | `lark-cli config init` |
+| 操作               | 命令                                                                       |
+| ------------------ | -------------------------------------------------------------------------- |
+| 查看版本           | `lark-cli --version`                                                       |
+| 一键创建新应用     | `lark-cli config init --new --brand feishu`                                |
+| 绑定已有应用       | `lark-cli config init`                                                     |
 | 非交互绑定已有应用 | `lark-cli config init --app-id <App ID> --app-secret-stdin --brand feishu` |
-| 登录当前用户 | `lark-cli auth login --domain im` |
-| 查看登录状态 | `lark-cli auth status --json` |
-| 发送测试消息 | `lark-cli im +messages-send --as bot --user-id <open_id> --text "hello"` |
+| 登录当前用户       | `lark-cli auth login --domain im`                                          |
+| 查看登录状态       | `lark-cli auth status --json`                                              |
+| 发送测试消息       | `lark-cli im +messages-send --as bot --user-id <open_id> --text "hello"`   |
