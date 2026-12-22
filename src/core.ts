@@ -52,6 +52,8 @@ export interface NormalizedPr {
   headOwner: string;
   headRepoUrl: string;
   pipelineHint: PipelineHint;
+  /** GitCode 原始字段 mergeable：是否存在合并冲突（true 表示无冲突）。 */
+  platformMergeable: boolean | null;
 }
 export type RunStatus = 'canceled' | 'failed' | 'running' | 'success' | 'skipped' | 'completed' | 'unknown';
 export interface NormalizedRun {
@@ -464,7 +466,8 @@ export function normalizePr(raw: unknown, repo: unknown, number: unknown): Norma
   const authorRaw = field(obj, ['author', 'user', 'creator', 'authorName', 'author_name', 'username']),
     author = typeof authorRaw === 'string' ? authorRaw : (field(authorRaw, ['login', 'name', 'username', 'nickname']) ?? '');
   const headSha = deepFirst(obj, ['head.sha', 'headSha', 'head_sha', 'sha']) ?? '',
-    headRepoField = prop(prop(obj, 'head'), 'repo');
+    headRepoField = prop(prop(obj, 'head'), 'repo'),
+    platformMergeable = prop(obj, 'mergeable');
   const headRepoObj = isObject(headRepoField)
     ? headRepoField
     : isObject(prop(obj, 'sourceRepo'))
@@ -528,7 +531,8 @@ export function normalizePr(raw: unknown, repo: unknown, number: unknown): Norma
     headRepo,
     headOwner,
     headRepoUrl,
-    pipelineHint: normalizePipelineHint(field(obj, ['pipelineStatus', 'pipeline_status', 'ciStatus', 'ci_status', 'checksStatus', 'checks_status', 'pipeline', 'checks']))
+    pipelineHint: normalizePipelineHint(field(obj, ['pipelineStatus', 'pipeline_status', 'ciStatus', 'ci_status', 'checksStatus', 'checks_status', 'pipeline', 'checks'])),
+    platformMergeable: typeof platformMergeable === 'boolean' ? platformMergeable : null
   };
 }
 
@@ -905,6 +909,13 @@ export function isReviewComment(comment: unknown): boolean {
   if (String(comment.type ?? '') === 'diff_comment') return true;
   return /(🔴|🟡|🟢|🔵|🟠|High Priority|Medium Priority|Low Priority|\bP[0-3]\b|问题|建议|修复|改为|缺陷|风险|bug|issue|fix|should|must)/i.test(body);
 }
+const AI_REVIEW_PENDING_RE = /^[\s🤖]*AI\s*代码检视\s*正在进行中\s*[，,]\s*请稍候(?:\s*[.…。])*\s*$/i;
+export function isAiReviewPendingComment(comment: unknown): boolean {
+  return isObject(comment) && comment.isAi === true && AI_REVIEW_PENDING_RE.test(normalizedBody(comment.body));
+}
+export function isAiReviewPending(comments: unknown): boolean {
+  return arrOf(comments).some(isAiReviewPendingComment);
+}
 export function isActionable(comment: unknown): boolean {
   if (prop(comment, 'resolved') === true || String(prop(comment, 'type') ?? '') !== 'diff_comment') return false;
   const body = String(prop(comment, 'body') ?? '').trim(),
@@ -1091,9 +1102,11 @@ export function needsFixComments(pr: unknown): NormalizedComment[] {
 }
 export function isPrMergeable(pr: unknown): boolean {
   if (!pr || prop(pr, 'state') !== 'open') return false;
+  if (prop(pr, 'platformMergeable') !== true) return false;
   const pipeline = prop(pr, 'pipeline');
   if ((prop(pipeline, 'status') || prop(pr, 'pipelineHint') || 'none') !== 'success' || prop(pipeline, 'error')) return false;
   if (!prop(pr, 'commentsPulledAt') || prop(pr, 'commentsError')) return false;
+  if (isAiReviewPending(prop(pr, 'comments'))) return false;
   return arrOf(prop(pr, 'comments'))
     .filter(comment => comment && prop(comment, 'isReview'))
     .every(comment => prop(comment, 'resolved') === true);
@@ -1112,6 +1125,23 @@ export function reviewNotificationFingerprint(pr: unknown): string {
     .map(comment => [String(comment.id ?? ''), String(comment.body ?? ''), String(comment.path ?? ''), String(comment.line ?? ''), String(comment.fileUrl ?? '')].join('|'))
     .sort();
   return hashString(JSON.stringify({ key: prKey(pr), analysis: String(rec(prop(pr, 'analysis')).fingerprint ?? ''), comments }));
+}
+export function mergeableNotificationFingerprint(pr: unknown): string {
+  return hashString(JSON.stringify({ key: prKey(pr), headSha: String(prop(pr, 'headSha') ?? '') }));
+}
+export interface MergeableConfirmation {
+  headSha: string;
+  since: number;
+}
+export const MERGEABLE_CONFIRMATION_MS = 30_000;
+export function confirmMergeableReady(
+  previous: MergeableConfirmation | undefined,
+  headSha: string,
+  now: number,
+  delayMs: number = MERGEABLE_CONFIRMATION_MS
+): { ready: boolean; confirmation: MergeableConfirmation } {
+  if (!previous || previous.headSha !== headSha) return { ready: false, confirmation: { headSha, since: now } };
+  return { ready: now - previous.since >= delayMs, confirmation: previous };
 }
 
 const clampCardLimit = (value: unknown, fallback: number = 5): number => {
@@ -1140,11 +1170,13 @@ function cardFooter(pr: unknown, elements: Obj[]): Obj[] {
 }
 function cardBaseLines(pr: unknown): string[] {
   const number = prop(pr, 'number') ?? '',
+    url = cardUrl(prop(pr, 'url')),
     lines = [
       `**仓库：** ${cardText(prop(pr, 'repo'), 120) || '—'}`,
       `**PR：** ${cardLink(`#${number} ${prop(pr, 'title') || ''}`, prop(pr, 'url'))}`,
       `**分支：** ${cardText(prop(pr, 'branch'), 120) || '—'} → ${cardText(prop(pr, 'base'), 120) || '—'}`
     ];
+  if (url) lines.push(`**链接：** [${url}](${url})`);
   if (prop(pr, 'author')) lines.push(`**作者：** ${cardText(prop(pr, 'author'), 80)}`);
   return lines;
 }
@@ -1189,6 +1221,18 @@ export function buildReviewFeishuCard(pr: unknown, options: { maxItems?: unknown
   return {
     config: { wide_screen_mode: true },
     header: { title: { tag: 'plain_text', content: `PR #${number} 检视意见：${comments.length} 条需修改` }, template: 'orange' },
+    elements: cardFooter(pr, [{ tag: 'div', text: { tag: 'lark_md', content: lines.join('\n') } }])
+  };
+}
+export function buildMergeableFeishuCard(pr: unknown): Obj {
+  const number = prop(pr, 'number') ?? '',
+    headSha = cardText(prop(pr, 'headSha'), 40),
+    lines = cardBaseLines(pr);
+  lines.push('', '**GitCode 平台：** 无合并冲突', '**流水线：** 成功', '**检视意见：** 全部已解决');
+  if (headSha) lines.push(`**提交：** ${headSha}`);
+  return {
+    config: { wide_screen_mode: true },
+    header: { title: { tag: 'plain_text', content: `PR #${number} 满足可合入条件` }, template: 'green' },
     elements: cardFooter(pr, [{ tag: 'div', text: { tag: 'lark_md', content: lines.join('\n') } }])
   };
 }

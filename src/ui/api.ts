@@ -59,6 +59,7 @@ export interface NotifyPart {
 export interface Notify {
   pipeline?: NotifyPart;
   review?: NotifyPart;
+  mergeable?: NotifyPart;
 }
 export interface Pr {
   key: string;
@@ -85,6 +86,7 @@ export interface Pr {
   aiCount?: number;
   needsFixCount?: number;
   mergeable?: boolean;
+  reviewPending?: boolean;
   newCount?: number;
   commentCount?: number;
   commentsPulledAt?: string;

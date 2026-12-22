@@ -16,4 +16,5 @@
           identity: bot
           notifyPipeline: true
           notifyReview: true
+          notifyMergeable: true
           maxItems: 5

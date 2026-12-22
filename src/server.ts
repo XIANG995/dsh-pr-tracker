@@ -12,8 +12,10 @@ import {
   buildAnalysisPrompt,
   buildFixPrompt,
   buildLarkSendArgs,
+  buildMergeableFeishuCard,
   buildPipelineFeishuCard,
   buildReviewFeishuCard,
+  confirmMergeableReady,
   expandPathTemplate,
   extractAnalysisFromRecords,
   extractFeishuUserId,
@@ -23,9 +25,12 @@ import {
   filterWorktreeStatus,
   findArrayWith,
   fixBranchName,
+  isAiReviewPending,
   isPrMergeable,
   isReviewComment,
+  mergeableNotificationFingerprint,
   mergeDiscoveryRepos,
+  type MergeableConfirmation,
   needsFixComments,
   normalizeAnalysis,
   normalizeComment,
@@ -95,7 +100,7 @@ const runtimeConfigSchema = z.object({
 type RuntimeConfig = z.infer<typeof runtimeConfigSchema>;
 const notifyItemSchema = z.object({ fingerprint: stringField, sentAt: stringField, messageId: stringField, chatId: stringField, error: stringField, lastAttemptAt: stringField });
 const notifyValueSchema = z.preprocess(value => asRecord(value), notifyItemSchema);
-const notifySchema = z.preprocess(value => asRecord(value), z.object({ pipeline: notifyValueSchema, review: notifyValueSchema }));
+const notifySchema = z.preprocess(value => asRecord(value), z.object({ pipeline: notifyValueSchema, review: notifyValueSchema, mergeable: notifyValueSchema }));
 type NotifyState = z.infer<typeof notifySchema>;
 const feishuConfigSchema = z
   .object({
@@ -105,6 +110,7 @@ const feishuConfigSchema = z
     identity: z.preprocess(value => (value === 'user' ? 'user' : 'bot'), z.enum(['user', 'bot'])),
     notifyPipeline: z.preprocess(value => value !== false, z.boolean()),
     notifyReview: z.preprocess(value => value !== false, z.boolean()),
+    notifyMergeable: z.preprocess(value => value !== false, z.boolean()),
     maxItems: z.preprocess(value => clampNumber(value, 5, 1, 20), z.number()),
     larkCliPath: trimmedStringField,
     timeoutMs: z.preprocess(value => clampNumber(value, 30000, 3000, 120000), z.number())
@@ -619,6 +625,7 @@ function summarizePr(pr: Pr): Pr {
     aiCount: ai.length,
     needsFixCount: needs.length,
     mergeable: isPrMergeable(pr),
+    reviewPending: isAiReviewPending(comments),
     newCount: ai.filter((comment: any) => comment.isNew && comment.decision === 'needs-fix').length,
     commentCount: comments.length,
     commentsPulledAt: pr.commentsPulledAt || '',
@@ -701,6 +708,7 @@ export function apply(ctx: any, config: any): void {
   const discovery = { repos: [] as string[], errors: [] as string[], updatedAt: '' };
   const analysisJobs = new Map<string, Promise<void>>(),
     notifyJobs = new Map<string, Promise<void>>();
+  const mergeableReady = new Map<string, MergeableConfirmation>();
   let loadPromise: Promise<void> | null = null,
     refreshing: Promise<void> | null = null,
     persistChain = Promise.resolve();
@@ -915,7 +923,7 @@ export function apply(ctx: any, config: any): void {
   };
   const ensureNotify = (pr: Pr): NotifyState => {
     if (!pr.notify || typeof pr.notify !== 'object') pr.notify = normalizeNotify(null);
-    for (const kind of ['pipeline', 'review'] as const) if (!pr.notify[kind] || typeof pr.notify[kind] !== 'object') pr.notify[kind] = normalizeNotify(null)[kind];
+    for (const kind of ['pipeline', 'review', 'mergeable'] as const) if (!pr.notify[kind] || typeof pr.notify[kind] !== 'object') pr.notify[kind] = normalizeNotify(null)[kind];
     return pr.notify;
   };
   const ensureFix = (pr: Pr): Pr => {
@@ -933,6 +941,9 @@ export function apply(ctx: any, config: any): void {
   const withinRetryWindow = (lastAttemptAt: string): boolean => {
     const timestamp = Date.parse(String(lastAttemptAt || ''));
     return Number.isFinite(timestamp) && Date.now() - timestamp < 5 * 60 * 1000;
+  };
+  const resetMergeableReady = (pr?: Pr | null): void => {
+    if (pr?.key) mergeableReady.delete(String(pr.key));
   };
   const resolveLarkBinary = async (): Promise<{ command: string; argsPrefix: string[] } | null> => {
     if (larkBinary) return larkBinary;
@@ -977,7 +988,9 @@ export function apply(ctx: any, config: any): void {
     larkUserIdCache = id;
     return id;
   };
-  const sendFeishuCard = async (pr: Pr, kind: 'pipeline' | 'review', card: unknown, fingerprint: string): Promise<void> => {
+  type NotifyKind = 'pipeline' | 'review' | 'mergeable';
+  const notifyKeyPrefix: Record<NotifyKind, string> = { pipeline: 'p', review: 'r', mergeable: 'm' };
+  const sendFeishuCard = async (pr: Pr, kind: NotifyKind, card: unknown, fingerprint: string): Promise<void> => {
     const notify = ensureNotify(pr)[kind],
       jobKey = `${pr.key}:${kind}`,
       existing = notifyJobs.get(jobKey);
@@ -985,7 +998,7 @@ export function apply(ctx: any, config: any): void {
     notify.lastAttemptAt = new Date().toISOString();
     const job = resolveFeishuUserId()
       .then(async userId => {
-        const result = await runLarkCli(buildLarkSendArgs({ userId, identity: feishu.identity, card, idempotencyKey: `dshpr-${kind === 'pipeline' ? 'p' : 'r'}-${fingerprint}` }));
+        const result = await runLarkCli(buildLarkSendArgs({ userId, identity: feishu.identity, card, idempotencyKey: `dshpr-${notifyKeyPrefix[kind]}-${fingerprint}` }));
         const parsed: any = parseLarkSendResult(result.stdout);
         if (result.status !== 0 || !parsed.ok) throw new Error(parsed.error || larkCliError(result) || `lark-cli 退出码 ${result.status}`);
         notify.fingerprint = fingerprint;
@@ -1027,12 +1040,31 @@ export function apply(ctx: any, config: any): void {
   };
   const maybeNotifyReview = async (pr: Pr): Promise<void> => {
     if (!pr || !feishu.enabled || !feishu.notifyReview || pr.state !== 'open') return;
+    if (isAiReviewPending(pr.comments || [])) return;
     const analysis = ensureAnalysis(pr),
       commentsFingerprint = aiCommentsFingerprint(pr.comments || []);
     if (currentConfig.autoAnalysis && !(analysis.status === 'done' && analysis.fingerprint === commentsFingerprint)) return;
     const fingerprint = reviewNotificationFingerprint(pr),
       actionable = needsFixComments(pr).length > 0;
     await deliverFeishuCard(pr, 'review', fingerprint, actionable, actionable ? buildReviewFeishuCard(pr, { maxItems: feishu.maxItems }) : null);
+  };
+  const maybeNotifyMergeable = async (pr: Pr): Promise<void> => {
+    if (!pr || !feishu.enabled || !feishu.notifyMergeable || !isPrMergeable(pr)) {
+      resetMergeableReady(pr);
+      return;
+    }
+    const key = String(pr.key || ''),
+      notify = ensureNotify(pr).mergeable,
+      fingerprint = mergeableNotificationFingerprint(pr);
+    if (notify.fingerprint === fingerprint) {
+      mergeableReady.delete(key);
+      return;
+    }
+    const next = confirmMergeableReady(mergeableReady.get(key), String(pr.headSha || ''), Date.now());
+    mergeableReady.set(key, next.confirmation);
+    if (!next.ready) return;
+    if (notify.error && withinRetryWindow(notify.lastAttemptAt)) return;
+    await sendFeishuCard(pr, 'mergeable', buildMergeableFeishuCard(pr), fingerprint);
   };
   const refreshPr = async (pr: Pr): Promise<boolean> => {
     await ensurePrLocalPath(pr);
@@ -1043,15 +1075,18 @@ export function apply(ctx: any, config: any): void {
     if (view.auth) {
       pr.error = AUTH_MESSAGE;
       state.authError = pr.error;
+      resetMergeableReady(pr);
       return false;
     }
     if (view.status !== 0) {
       pr.error = cleanError(view) || 'gitcode pr view 执行失败';
+      resetMergeableReady(pr);
       return false;
     }
     const parsed = parseJsonLoose(view.stdout);
     if (!parsed) {
       pr.error = '无法解析 gitcode pr view 的 JSON 输出';
+      resetMergeableReady(pr);
       return false;
     }
     Object.assign(pr, normalizePr(extractPrObject(parsed), pr.repo, pr.number), { error: '' });
@@ -1084,15 +1119,18 @@ export function apply(ctx: any, config: any): void {
     if (result.auth) {
       pr.commentsError = AUTH_MESSAGE;
       state.authError = pr.commentsError;
+      resetMergeableReady(pr);
       return false;
     }
     if (result.status !== 0) {
       pr.commentsError = cleanError(result) || '获取检视意见失败';
+      resetMergeableReady(pr);
       return false;
     }
     const parsed = parseJsonLoose(result.stdout);
     if (!parsed) {
       pr.commentsError = '无法解析 gitcode pr comments 的 JSON 输出';
+      resetMergeableReady(pr);
       return false;
     }
     const array = findArrayWith(parsed, (item: any) => ['body', 'content', 'note', 'text', 'message', 'comment'].some(key => key in item)) ?? [];
@@ -1121,6 +1159,7 @@ export function apply(ctx: any, config: any): void {
     if (analysis && analysis.status === 'done' && analysis.fingerprint === analysisFingerprint(pr.comments)) syncAnalysisDecisions(pr.comments, analysis.items);
     maybeStartAnalysis(pr);
     void maybeNotifyReview(pr).catch(error => console.warn('[dsh-pr-tracker] review notification failed:', messageOf(error)));
+    void maybeNotifyMergeable(pr).catch(error => console.warn('[dsh-pr-tracker] mergeable notification failed:', messageOf(error)));
     return true;
   };
   const maybeStartAnalysis = (pr: Pr, options: any = {}): void => {
@@ -1562,6 +1601,7 @@ export function apply(ctx: any, config: any): void {
         if (index < 0) return send(404, { ok: false, error: '未找到该 PR' });
         const [removed] = state.prs.splice(index, 1),
           warnings: string[] = [];
+        mergeableReady.delete(key);
         if (removed?.repoPath) {
           try {
             const fix = normalizeFix(removed.fix);

@@ -311,7 +311,11 @@ export function TrackerPanel({ t = fallbackT, openSession, loadModelCatalog }: {
                     <div className="badges">
                       <Badge tone={pr.state}>{stateLabel(t, pr.state)}</Badge>
                       <Badge tone={pr.pipelineStatus}>{`${t('pipelineShort')} ${pipelineLabel(t, pr.pipelineStatus)}`}</Badge>
-                      {pr.mergeable ? <Badge tone="success">{t('mergeable')}</Badge> : null}
+                      {pr.mergeable ? (
+                        <Badge tone="success">{t('mergeable')}</Badge>
+                      ) : pr.reviewPending ? (
+                        <Badge tone="running">{t('aiReviewPending')}</Badge>
+                      ) : null}
                       {pr.needsFixCount && pr.needsFixCount > 0 ? <Badge tone="needs">{`${t('needsFix')} ${pr.needsFixCount}`}</Badge> : null}
                       {pr.newCount && pr.newCount > 0 ? <Badge tone="new">{`+${pr.newCount} ${t('newComments')}`}</Badge> : null}
                       {pr.analysisStatus === 'running' ? <Badge tone="running">{t('analyzing')}</Badge> : null}
@@ -701,6 +705,15 @@ function PrDetailView({
             <InfoItem label={t('pipeline')}>
               <Badge tone={d.pipelineStatus}>{pipelineLabel(t, d.pipelineStatus)}</Badge>
             </InfoItem>
+            <InfoItem label={t('mergeable')}>
+              {d.mergeable ? (
+                <Badge tone="success">{t('mergeable')}</Badge>
+              ) : d.reviewPending ? (
+                <Badge tone="running">{t('aiReviewPending')}</Badge>
+              ) : (
+                '—'
+              )}
+            </InfoItem>
             <InfoItem label={t('branch')}>{d.branch || '—'}</InfoItem>
             <InfoItem label={t('base')}>{d.base || '—'}</InfoItem>
             <InfoItem label={t('author')}>{d.author || '—'}</InfoItem>
@@ -715,6 +728,7 @@ function PrDetailView({
             <InfoItem label={t('commentsPulledAt')}>{formatTime(d.commentsPulledAt)}</InfoItem>
             <InfoItem label={t('notifyPipeline')}>{notifyLine(t, d.notify && d.notify.pipeline)}</InfoItem>
             <InfoItem label={t('notifyReview')}>{notifyLine(t, d.notify && d.notify.review)}</InfoItem>
+            <InfoItem label={t('notifyMergeable')}>{notifyLine(t, d.notify && d.notify.mergeable)}</InfoItem>
           </div>
           {d.error ? <Banner kind="error">{d.error}</Banner> : null}
           {d.pipeline && d.pipeline.error ? <Banner kind="warn">{d.pipeline.error}</Banner> : null}

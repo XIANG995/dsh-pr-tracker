@@ -10,16 +10,22 @@ import {
   filterWorktreeStatus,
   fixBranchName,
   buildLarkSendArgs,
+  buildMergeableFeishuCard,
   buildPipelineFeishuCard,
   buildReviewFeishuCard,
+  confirmMergeableReady,
   expandPathTemplate,
   extractAnalysisFromRecords,
   extractFeishuUserId,
   extractPrCreates,
   extractPrObject,
   findArrayWith,
+  isAiReviewPending,
+  isAiReviewPendingComment,
   isPrMergeable,
   isReviewComment,
+  MERGEABLE_CONFIRMATION_MS,
+  mergeableNotificationFingerprint,
   needsFixComments,
   normalizeAnalysis,
   normalizeComment,
@@ -318,6 +324,11 @@ test('normalizePr handles common field variants and hints', () => {
   assert.equal(pr.author, 'ai-bot');
   assert.equal(pr.url, 'https://gitcode.com/o/r/pull/10');
   assert.equal(pr.pipelineHint, 'success');
+  assert.equal(pr.platformMergeable, null);
+  const platform = normalizePr({ mergeable: true, mergeable_state: { state: false } }, 'o/r', 10);
+  assert.equal(platform.platformMergeable, true);
+  const unconfirmed = normalizePr({ mergeable: 'true', mergeable_state: { state: 1 } }, 'o/r', 10);
+  assert.equal(unconfirmed.platformMergeable, null);
   assert.equal(normalizePr({ state: 'merged' }, 'o/r', 1).state, 'merged');
   assert.equal(normalizePr({ state: 'closed' }, 'o/r', 1).state, 'closed');
 });
@@ -904,6 +915,12 @@ test('notification fingerprints change with failed runs, needs-fix decisions and
     }),
     reviewNotificationFingerprint({ ...pr, comments: [pr.comments[1]] })
   );
+  const mergeableFp = mergeableNotificationFingerprint({ ...pr, headSha: 'abc123' });
+  assert.equal(
+    mergeableNotificationFingerprint({ ...pr, headSha: 'abc123', platformMergeable: false, pipeline: { status: 'failed' } }),
+    mergeableFp
+  );
+  assert.notEqual(mergeableNotificationFingerprint({ ...pr, headSha: 'def456' }), mergeableFp);
 });
 
 test('normalizeComment extracts missing file path from reply diff link', () => {
@@ -978,6 +995,7 @@ test('Feishu cards include failed runs and only needs-fix comments with links', 
   assert.equal(pipeline.header.template, 'red');
   const pipelineText = pipeline.elements[0].text.content;
   assert.match(pipelineText, /失败（共 3 个任务，失败 2 个）/);
+  assert.match(pipelineText, /\*\*链接：\*\* \[https:\/\/gitcode\.com\/o\/r\/pull\/9\]\(https:\/\/gitcode\.com\/o\/r\/pull\/9\)/);
   assert.match(pipelineText, /ut/);
   assert.doesNotMatch(pipelineText, /build/);
   assert.match(pipelineText, /还有 1 个失败任务/);
@@ -992,6 +1010,17 @@ test('Feishu cards include failed runs and only needs-fix comments with links', 
   assert.match(reviewText, /还有 1 条需修改意见/);
   assert.doesNotMatch(reviewText, /ignored c/);
   assert.doesNotMatch(reviewText, /src\/c\.ts/);
+
+  const mergeable = buildMergeableFeishuCard({ ...pr, headSha: '31f6ec13afef103ea0b0d3359a4d7eba817803f6' });
+  assert.equal(mergeable.header.title.content, 'PR #9 满足可合入条件');
+  assert.equal(mergeable.header.template, 'green');
+  const mergeableText = mergeable.elements[0].text.content;
+  assert.match(mergeableText, /\*\*链接：\*\* \[https:\/\/gitcode\.com\/o\/r\/pull\/9\]\(https:\/\/gitcode\.com\/o\/r\/pull\/9\)/);
+  assert.match(mergeableText, /GitCode 平台：\*\* 无合并冲突/);
+  assert.match(mergeableText, /流水线：\*\* 成功/);
+  assert.match(mergeableText, /检视意见：\*\* 全部已解决/);
+  assert.match(mergeableText, /31f6ec13afef103ea0b0d3359a4d7eba817803f6/);
+  assert.equal(mergeable.elements[1].actions[0].url, 'https://gitcode.com/o/r/pull/9');
 });
 
 test('lark-cli helpers resolve the current user and parse send results', () => {
@@ -1018,9 +1047,10 @@ test('lark-cli helpers resolve the current user and parse send results', () => {
   assert.equal(args[args.indexOf('--idempotency-key') + 1], 'dshpr-p-abc');
 });
 
-test('isPrMergeable requires open PR, all pipelines succeeded and all reviews resolved', () => {
+test('isPrMergeable requires open PR, GitCode mergeable, all pipelines succeeded and all reviews resolved', () => {
   const base = {
     state: 'open',
+    platformMergeable: true,
     pipeline: { status: 'success', runs: [{ id: 'r1', status: 'success' }] },
     commentsPulledAt: '2026-12-17T12:00:00.000Z',
     commentsError: '',
@@ -1031,12 +1061,65 @@ test('isPrMergeable requires open PR, all pipelines succeeded and all reviews re
   };
   assert.equal(isPrMergeable(base), true);
   assert.equal(isPrMergeable({ ...base, state: 'merged' }), false);
+  assert.equal(isPrMergeable({ ...base, platformMergeable: false }), false);
+  assert.equal(isPrMergeable({ ...base, platformMergeable: 'true' }), false);
+  assert.equal(isPrMergeable({ ...base, platformMergeable: undefined }), false);
   assert.equal(isPrMergeable({ ...base, pipeline: { status: 'failed', runs: [] } }), false);
   assert.equal(isPrMergeable({ ...base, pipeline: { status: 'success', error: 'boom' } }), false);
   assert.equal(isPrMergeable({ ...base, commentsPulledAt: '' }), false);
   assert.equal(isPrMergeable({ ...base, commentsError: 'failed' }), false);
   assert.equal(isPrMergeable({ ...base, comments: [{ id: 'c1', isReview: true, resolved: false }] }), false);
   assert.equal(isPrMergeable({ ...base, comments: [] }), true);
+});
+
+test('AI review placeholder blocks mergeable and is detected only from the exact AI body', () => {
+  const at = (body, extra = {}) => ({ isAi: true, body, ...extra });
+  assert.equal(isAiReviewPending([at('🤖 AI 代码检视正在进行中，请稍候…')]), true);
+  assert.equal(isAiReviewPending([at('  🤖  AI 代码检视正在进行中, 请稍候...  \r\n')]), true);
+  assert.equal(isAiReviewPending([at('AI 代码检视正在进行中，请稍候')]), true);
+  assert.equal(isAiReviewPending([at('> 🤖 AI 代码检视正在进行中，请稍候…')]), false);
+  assert.equal(isAiReviewPending([at('🤖 AI 代码检视正在进行中，请稍候… 已修复')]), false);
+  assert.equal(isAiReviewPending([at('AI 代码检视正在进行中，请稍候…', { isAi: false })]), false);
+  assert.equal(isAiReviewPending([at('AI 代码检视正在进行中，请稍候…', { isAi: 'true' })]), false);
+  assert.equal(isAiReviewPendingComment({ isAi: true, body: '其他评论' }), false);
+  assert.equal(isAiReviewPending('not-an-array'), false);
+  const fromRaw = normalizeComment(
+    { id: 212547511, body: '🤖 AI 代码检视正在进行中，请稍候…', user: { login: 'atomgit-bot' }, comment_type: 'pr_comment', resolved: false },
+    'example/repo',
+    264,
+    0
+  );
+  assert.equal(fromRaw.isAi, true);
+  assert.equal(fromRaw.isReview, false);
+  assert.equal(isAiReviewPending([fromRaw]), true);
+
+  const base = {
+    state: 'open',
+    platformMergeable: true,
+    pipeline: { status: 'success' },
+    commentsPulledAt: '2026-12-17T12:00:00.000Z',
+    comments: []
+  };
+  const placeholder = { id: 'pending', isAi: true, isReview: false, resolved: false, body: '🤖 AI 代码检视正在进行中，请稍候…' };
+  assert.equal(isPrMergeable({ ...base, comments: [placeholder] }), false);
+  assert.equal(isPrMergeable({ ...base, comments: [{ ...placeholder, body: '🟡 **Medium Priority**\n\n**建议**：修复问题' }] }), true);
+  assert.equal(isPrMergeable({ ...base, comments: [{ ...placeholder, body: '> 🤖 AI 代码检视正在进行中，请稍候…' }] }), true);
+  assert.equal(isPrMergeable({ ...base, comments: [{ ...placeholder, isAi: false }] }), true);
+});
+
+test('mergeable readiness requires the same head to stay ready for 30 seconds', () => {
+  assert.equal(MERGEABLE_CONFIRMATION_MS, 30_000);
+  const first = confirmMergeableReady(undefined, 'head1', 1000);
+  assert.equal(first.ready, false);
+  assert.deepEqual(first.confirmation, { headSha: 'head1', since: 1000 });
+  assert.equal(confirmMergeableReady(first.confirmation, 'head1', 1000 + MERGEABLE_CONFIRMATION_MS - 1).ready, false);
+  const stable = confirmMergeableReady(first.confirmation, 'head1', 1000 + MERGEABLE_CONFIRMATION_MS);
+  assert.equal(stable.ready, true);
+  assert.deepEqual(stable.confirmation, first.confirmation);
+  const changed = confirmMergeableReady(first.confirmation, 'head2', 50_000);
+  assert.equal(changed.ready, false);
+  assert.deepEqual(changed.confirmation, { headSha: 'head2', since: 50_000 });
+  assert.equal(confirmMergeableReady(undefined, 'head1', 2000).confirmation.since, 2000);
 });
 
 test('parsePrRef accepts GitCode PR URLs and owner/repo#number references', () => {
