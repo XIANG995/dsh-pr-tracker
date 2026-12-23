@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import * as core from '../dist/core.js';
 import {
   aiCommentsFingerprint,
+  analysisFingerprint,
   assistantTextFromRecords,
   attachFileLinks,
+  autoAnalysisUsed,
   buildAnalysisPrompt,
   buildFixPrompt,
   filterWorktreeStatus,
@@ -22,6 +24,7 @@ import {
   findArrayWith,
   isAiReviewPending,
   isAiReviewPendingComment,
+  isAnalysisCurrent,
   isPrMergeable,
   isReviewComment,
   MERGEABLE_CONFIRMATION_MS,
@@ -921,6 +924,29 @@ test('notification fingerprints change with failed runs, needs-fix decisions and
     mergeableFp
   );
   assert.notEqual(mergeableNotificationFingerprint({ ...pr, headSha: 'def456' }), mergeableFp);
+});
+
+test('a completed analysis is current for review notifications only with the versioned fingerprint', () => {
+  const comments = [{ id: 'c1', isAi: true, isReview: true, resolved: false, body: 'fix a', path: 'a.ts', line: 1 }],
+    fingerprint = analysisFingerprint(comments);
+  assert.equal(isAnalysisCurrent({ status: 'done', fingerprint }, comments), true);
+  assert.equal(isAnalysisCurrent({ status: 'done', fingerprint: aiCommentsFingerprint(comments) }, comments), false);
+  assert.equal(isAnalysisCurrent({ status: 'running', fingerprint }, comments), false);
+  assert.equal(isAnalysisCurrent({ status: 'done', fingerprint }, [...comments, { ...comments[0], id: 'c2' }]), false);
+});
+
+test('automatic analysis is marked once and respects explicit new-format records', () => {
+  assert.equal(autoAnalysisUsed({ status: 'idle', autoAnalyzed: false }), false);
+  assert.equal(autoAnalysisUsed({ status: 'done', autoAnalyzed: true }), true);
+  // A manual analysis is explicit and must not consume the automatic attempt.
+  assert.equal(autoAnalysisUsed({ status: 'done', autoAnalyzed: false, sessionId: 'manual', summary: 'done' }), false);
+  // Legacy records have no marker: infer whether a real analysis already happened.
+  assert.equal(autoAnalysisUsed({ status: 'done', summary: '', items: [], sessionId: '', startedAt: '', finishedAt: 't' }), false);
+  assert.equal(autoAnalysisUsed({ status: 'done', summary: 'found issue' }), true);
+  assert.equal(autoAnalysisUsed({ status: 'done', items: [{ commentId: 'c1' }] }), true);
+  assert.equal(autoAnalysisUsed({ status: 'done', sessionId: 's1' }), true);
+  assert.equal(autoAnalysisUsed({ status: 'running', startedAt: '' }), true);
+  assert.equal(autoAnalysisUsed({ status: 'error' }), true);
 });
 
 test('normalizeComment extracts missing file path from reply diff link', () => {

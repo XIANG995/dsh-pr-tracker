@@ -6,9 +6,10 @@ import { execa } from 'execa';
 import { simpleGit } from 'simple-git';
 import { z } from 'zod';
 import {
-  aiCommentsFingerprint,
+  analysisFingerprint,
   assistantTextFromRecords,
   attachFileLinks,
+  autoAnalysisUsed,
   buildAnalysisPrompt,
   buildFixPrompt,
   buildLarkSendArgs,
@@ -26,6 +27,7 @@ import {
   findArrayWith,
   fixBranchName,
   isAiReviewPending,
+  isAnalysisCurrent,
   isPrMergeable,
   isReviewComment,
   mergeableNotificationFingerprint,
@@ -58,7 +60,6 @@ const DB_FILE = path.join(DATA_DIR, 'pr-tracker.db');
 const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
 const API_PATH = '/pr-tracker/api';
 const COMMAND = process.platform === 'win32' ? 'gitcode.exe' : 'gitcode';
-const ANALYSIS_SOURCE_VERSION = 'source-worktree-v2';
 const AUTH_MESSAGE = 'gitcode CLI 未登录，请执行 gitcode auth login（或配置 GC_TOKEN）';
 const INSTALL_MODES = ['on-demand', 'before-fix', 'never'] as const;
 const LARK_AUTH_ERROR = '未找到 lark-cli，请先安装并加入 PATH，或配置 feishu.larkCliPath';
@@ -74,7 +75,6 @@ const clampNumber = (value: unknown, fallback: number, min: number, max: number)
   return Number.isFinite(number) ? Math.min(max, Math.max(min, Math.round(number))) : fallback;
 };
 const toBoolean = (value: unknown): boolean => value !== false && value !== 'false' && value !== 0 && value !== '0';
-const analysisFingerprint = (comments: unknown): string => `${aiCommentsFingerprint(comments || [])}|${ANALYSIS_SOURCE_VERSION}`;
 const clipError = (text: string): string => (text.length > 600 ? `${text.slice(0, 600)}…` : text);
 
 // Inputs are normalised at the boundary; everything below works on the validated shapes.
@@ -143,7 +143,7 @@ function normalizeRuntimeConfig(raw: unknown, base?: unknown): RuntimeConfig {
 const normalizeFeishuConfig = (raw: unknown): FeishuConfig => feishuConfigSchema.parse(asRecord(raw));
 const normalizeNotify = (raw: unknown): NotifyState => notifySchema.parse(raw);
 function emptyAnalysis(): Pr {
-  return { status: 'idle', fingerprint: '', summary: '', items: [], sessionId: '', startedAt: '', finishedAt: '', error: '', worktreeDir: '', sourceCommit: '', usedLatest: false };
+  return { status: 'idle', fingerprint: '', summary: '', items: [], sessionId: '', startedAt: '', finishedAt: '', error: '', worktreeDir: '', sourceCommit: '', usedLatest: false, autoAnalyzed: false };
 }
 const emptyPipeline = (): Pr => ({ runs: [], status: 'none', updatedAt: '', error: '' });
 function createPrRecord(base: Pr, overrides: Pr, now: string): Pr {
@@ -276,9 +276,18 @@ const pathExists = async (target: string): Promise<boolean> => {
 };
 
 // All git commands go through simple-git; gitRun keeps its non-throwing result shape for the callers below.
-async function gitRun(dir: string, args: string[], timeoutMs = 15000): Promise<{ ok: boolean; stdout: string; error: string }> {
+export async function gitRun(dir: string, args: string[], timeoutMs = 15000): Promise<{ ok: boolean; stdout: string; error: string }> {
   try {
-    const stdout = await simpleGit({ baseDir: dir, timeout: { block: timeoutMs } }).raw(args);
+    const stdout = await simpleGit({
+      baseDir: dir,
+      timeout: { block: timeoutMs },
+      // simple-git ignores non-zero exits without stderr by default; quiet probes (e.g. show-ref --quiet) rely on exit codes.
+      errors: (error, result) => {
+        if (error || !result.exitCode) return error;
+        const output = Buffer.concat([...result.stdErr, ...result.stdOut]).toString().trim();
+        return new Error(output || `git exited with code ${result.exitCode}`);
+      }
+    }).raw(args);
     return { ok: true, stdout: String(stdout ?? ''), error: '' };
   } catch (error) {
     return { ok: false, stdout: '', error: messageOf(error) };
@@ -519,7 +528,8 @@ function normalizeStoredPr(pr: Pr): Pr {
     error: str(raw.error),
     worktreeDir: str(raw.worktreeDir),
     sourceCommit: str(raw.sourceCommit),
-    usedLatest: raw.usedLatest === true
+    usedLatest: raw.usedLatest === true,
+    autoAnalyzed: autoAnalysisUsed(raw)
   };
   if (analysis.status === 'running') {
     analysis.status = 'idle';
@@ -935,7 +945,8 @@ export function apply(ctx: any, config: any): void {
     return Object.assign(pr.analysis, {
       worktreeDir: typeof pr.analysis.worktreeDir === 'string' ? pr.analysis.worktreeDir : '',
       sourceCommit: typeof pr.analysis.sourceCommit === 'string' ? pr.analysis.sourceCommit : '',
-      usedLatest: typeof pr.analysis.usedLatest === 'boolean' ? pr.analysis.usedLatest : false
+      usedLatest: typeof pr.analysis.usedLatest === 'boolean' ? pr.analysis.usedLatest : false,
+      autoAnalyzed: autoAnalysisUsed(pr.analysis)
     });
   };
   const withinRetryWindow = (lastAttemptAt: string): boolean => {
@@ -1041,9 +1052,8 @@ export function apply(ctx: any, config: any): void {
   const maybeNotifyReview = async (pr: Pr): Promise<void> => {
     if (!pr || !feishu.enabled || !feishu.notifyReview || pr.state !== 'open') return;
     if (isAiReviewPending(pr.comments || [])) return;
-    const analysis = ensureAnalysis(pr),
-      commentsFingerprint = aiCommentsFingerprint(pr.comments || []);
-    if (currentConfig.autoAnalysis && !(analysis.status === 'done' && analysis.fingerprint === commentsFingerprint)) return;
+    const analysis = ensureAnalysis(pr);
+    if (currentConfig.autoAnalysis && !isAnalysisCurrent(analysis, pr.comments || [])) return;
     const fingerprint = reviewNotificationFingerprint(pr),
       actionable = needsFixComments(pr).length > 0;
     await deliverFeishuCard(pr, 'review', fingerprint, actionable, actionable ? buildReviewFeishuCard(pr, { maxItems: feishu.maxItems }) : null);
@@ -1156,7 +1166,7 @@ export function apply(ctx: any, config: any): void {
     attachFileLinks(pr.comments, changedFiles, { repo: pr.repo, headSha: pr.headSha, number: pr.number });
     pr.commentsError = '';
     const analysis = pr.analysis;
-    if (analysis && analysis.status === 'done' && analysis.fingerprint === analysisFingerprint(pr.comments)) syncAnalysisDecisions(pr.comments, analysis.items);
+    if (analysis && isAnalysisCurrent(analysis, pr.comments)) syncAnalysisDecisions(pr.comments, analysis.items);
     maybeStartAnalysis(pr);
     void maybeNotifyReview(pr).catch(error => console.warn('[dsh-pr-tracker] review notification failed:', messageOf(error)));
     void maybeNotifyMergeable(pr).catch(error => console.warn('[dsh-pr-tracker] mergeable notification failed:', messageOf(error)));
@@ -1174,8 +1184,11 @@ export function apply(ctx: any, config: any): void {
         void persist();
         return;
       }
-    } else if (analysisJobs.has(pr.key)) return;
+      // Automatic analysis is lifetime-limited to one attempt per PR; manual re-analysis below is not limited.
+      if (analysis.autoAnalyzed) return;
+    }
     if (analysisJobs.has(pr.key)) return;
+    if (!options.force) analysis.autoAnalyzed = true;
     const cwd = pr.repoPath || pr.cwd || '';
     if (!cwd) {
       Object.assign(analysis, { status: 'error', fingerprint, error: '该 PR 未找到本地代码目录，请检查列表页“配置”中的本地仓库根目录和目录模板', finishedAt: new Date().toISOString() });
@@ -1189,10 +1202,6 @@ export function apply(ctx: any, config: any): void {
       .catch(error => console.warn('[dsh-pr-tracker] analysis failed:', messageOf(error)))
       .finally(() => {
         analysisJobs.delete(pr.key);
-        if (currentConfig.autoAnalysis && pr.state === 'open' && analysisFingerprint(pr.comments) !== analysis.fingerprint)
-          setTimeout(() => {
-            maybeStartAnalysis(pr);
-          }, 500);
       });
     analysisJobs.set(pr.key, job);
     analysisChain = job.catch(() => {});

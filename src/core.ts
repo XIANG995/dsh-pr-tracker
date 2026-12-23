@@ -670,6 +670,27 @@ function hashString(input: string): string {
   for (let i = 0; i < input.length; i += 1) hash = ((hash << 5) + hash + input.charCodeAt(i)) >>> 0;
   return hash.toString(16);
 }
+export const ANALYSIS_SOURCE_VERSION = 'source-worktree-v2';
+export function analysisFingerprint(comments: unknown): string {
+  return `${aiCommentsFingerprint(comments || [])}|${ANALYSIS_SOURCE_VERSION}`;
+}
+/** A completed analysis is current only when it matches the comments fingerprint used to start it. */
+export function isAnalysisCurrent(analysis: unknown, comments: unknown): boolean {
+  return prop(analysis, 'status') === 'done' && prop(analysis, 'fingerprint') === analysisFingerprint(comments);
+}
+
+/** Whether this PR has used its single automatic analysis; legacy records are inferred from prior work. */
+export function autoAnalysisUsed(analysis: unknown): boolean {
+  const value = rec(analysis);
+  if (typeof value.autoAnalyzed === 'boolean') return value.autoAnalyzed;
+  return (
+    arrOf(value.items).length > 0 ||
+    Boolean(String(value.summary ?? '').trim() || String(value.sessionId ?? '').trim() || String(value.startedAt ?? '').trim()) ||
+    value.status === 'error' ||
+    value.status === 'running'
+  );
+}
+
 export function aiCommentsFingerprint(comments: unknown): string {
   return hashString(
     JSON.stringify(
