@@ -456,12 +456,21 @@ dsh-pr-tracker/
 │  ├─ pr-tracker.db                      # 主存储：SQLite 数据库（tracker_state 单表单文档）
 │  └─ config.json                        # 列表页“配置”保存的覆盖配置（首次保存后生成）
 ├─ src/
-│  ├─ server.ts                          # DSH 生命周期、路由、轮询与 Agent 编排
-│  ├─ core.ts / schema.ts                # 领域规则、zod 数据结构
-│  ├─ store.ts                           # SQLite 存储、旧关系表迁移
-│  ├─ client.tsx / ui/                   # React Query + React Hook Form 面板
-│  └─ assets.d.ts                        # CSS / SVG 资源类型声明
-├─ test/                                 # node:test 测试（领域规则、存储、迁移）
+│  ├─ server.ts                          # 兼容导出：宿主加载 apply/inject，包入口保持不变
+│  ├─ runtime.ts                         # 组合根：轮询、分析/修复任务、生命周期与依赖装配
+│  ├─ server/routes.ts                   # HTTP 边界：解析、状态码与响应，通过注入调用业务
+│  ├─ application/                       # 通知判定/去重、发送尝试代次与关闭排空
+│  ├─ domain/                            # 纯规则：PR、评论、流水线、分析、飞书指纹/卡片、提示词
+│  ├─ adapters/                          # Git、GitCode、lark-cli、路径与子进程边界
+│  ├─ shared/                            # 前后端契约 schema、串行队列、按 key 锁与工具
+│  ├─ config.ts / schema.ts / types.ts   # 配置归一化、边界校验与内部类型
+│  ├─ core.ts                            # 向后兼容的领域规则汇总导出
+│  ├─ store.ts / locations.ts            # SQLite 单文档存储、旧表迁移与数据位置
+│  ├─ client.tsx / ui/                   # React Query + React Hook Form
+│  │  ├─ api.ts                          # 前端 API 客户端
+│  │  └─ pr/                             # 列表、详情、分析/评论/流水线分区、hooks 与 helpers
+│  └─ vite-env.d.ts                      # CSS / SVG 资源类型声明
+├─ test/                                 # node:test：契约、领域/应用、存储迁移、生命周期与并发
 ├─ dist/                                 # npm run build 生成的宿主与面板入口
 └─ package.json / tsconfig.*.json / vite.config.js
 ```
@@ -482,4 +491,12 @@ npm run build
 npm test
 ```
 
-`npm run check` 执行服务端与客户端 TypeScript 类型检查；`npm run build` 生成 `dist/`；`npm test` 运行全部测试。测试覆盖 PR 输出解析（含 `--json`）、PR/流水线/评论归一化、AI 意见过滤与判定、修复指令生成、飞书卡片与通知指纹、目录模板和本地路径，以及 SQLite 存储与旧关系表迁移。
+`npm run check` 执行服务端与客户端 TypeScript 类型检查；`npm run build` 生成 `dist/`；`npm test` 会先检查并构建，再运行全部测试；`npm run verify` 是等同的验收入口。测试覆盖 PR 输出解析（含 `--json`）、PR/流水线/评论归一化、AI 意见过滤与判定、修复指令生成、飞书卡片与通知指纹、目录模板和本地路径、存储迁移，以及真实运行时边界（SQLite、HTTP、监听并发、关闭排空）和通知服务的可控时钟/异步并发回归。
+
+### 11.1 并发与一致性边界
+
+- **状态事务**：`SerialQueue` 串行化短状态事务；网络、Git、模型、会话和依赖安装不被全局锁覆盖。
+- **按 PR 排序**：同一 PR 的刷新、拉取、本地修复准备使用 `KeyedLock`；所有 worktree/分支变更另经全局资源队列。
+- **刷新合并**：定时轮询与手动刷新共用合并入口；手动刷新中保持一次强制刷新机会，不会被后续普通刷新覆盖。
+- **分析代次**：每个分析任务有独立 generation/AbortController；删除、重新分析或卸载旧任务后，迟到的提交和通知不能写回新记录。
+- **通知提交**：按 PR/通知类型串行；网络调用在事务外，结束后只在原尝试代次和原 live record 仍有效时写回；卸载先拒绝新任务，再排空已经接收的通知和请求，最后关闭存储。
