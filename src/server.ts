@@ -17,6 +17,8 @@ import {
   buildPipelineFeishuCard,
   buildReviewFeishuCard,
   confirmMergeableReady,
+  DEFAULT_POLL_WINDOW_END,
+  DEFAULT_POLL_WINDOW_START,
   expandPathTemplate,
   extractAnalysisFromRecords,
   extractFeishuUserId,
@@ -28,14 +30,17 @@ import {
   fixBranchName,
   isAiReviewPending,
   isAnalysisCurrent,
+  isPollWindowTime,
   isPrMergeable,
   isReviewComment,
+  isWithinPollWindow,
   mergeableNotificationFingerprint,
   mergeDiscoveryRepos,
   type MergeableConfirmation,
   needsFixComments,
   normalizeAnalysis,
   normalizeComment,
+  normalizePollWindowTime,
   normalizePathTemplates,
   normalizePr,
   normalizeRun,
@@ -92,11 +97,14 @@ const runtimeConfigSchema = z.object({
   localRepoRoot: z.preprocess(value => String(value ?? '').trim(), z.string()),
   localPathTemplates: z.preprocess(normalizePathTemplates, z.array(z.string())),
   pollIntervalSeconds: z.preprocess(value => clampNumber(value, 60, 10, 3600), z.number()),
+  pollWindowStart: z.preprocess(value => normalizePollWindowTime(value, DEFAULT_POLL_WINDOW_START), z.string()),
+  pollWindowEnd: z.preprocess(value => normalizePollWindowTime(value, DEFAULT_POLL_WINDOW_END), z.string()),
   autoAnalysis: boolField,
+  deleteFixBranchOnMerge: boolField,
   analysisTimeoutSeconds: z.preprocess(value => clampNumber(value, 600, 30, 3600), z.number()),
   analysisModel: modelField,
   installDependencies: installField
-});
+}).refine(cfg => cfg.pollWindowStart !== cfg.pollWindowEnd, { path: ['pollWindowEnd'], message: '轮询开始时间和结束时间不能相同' });
 type RuntimeConfig = z.infer<typeof runtimeConfigSchema>;
 const notifyItemSchema = z.object({ fingerprint: stringField, sentAt: stringField, messageId: stringField, chatId: stringField, error: stringField, lastAttemptAt: stringField });
 const notifyValueSchema = z.preprocess(value => asRecord(value), notifyItemSchema);
@@ -137,7 +145,7 @@ function normalizeInstallDependencies(raw: unknown): InstallMode {
   const value = String(raw ?? '').trim();
   return (INSTALL_MODES as readonly string[]).includes(value) ? (value as InstallMode) : 'on-demand';
 }
-function normalizeRuntimeConfig(raw: unknown, base?: unknown): RuntimeConfig {
+export function normalizeRuntimeConfig(raw: unknown, base?: unknown): RuntimeConfig {
   return runtimeConfigSchema.parse({ ...asRecord(base), ...asRecord(raw) });
 }
 const normalizeFeishuConfig = (raw: unknown): FeishuConfig => feishuConfigSchema.parse(asRecord(raw));
@@ -256,6 +264,10 @@ const sameFsPath = (left: unknown, right: unknown): boolean => {
   const a = path.resolve(String(left || '')),
     b = path.resolve(String(right || ''));
   return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+};
+const fsPathKey = (value: unknown): string => {
+  const resolved = path.resolve(String(value || ''));
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 };
 function repoUrlMatches(origin: unknown, owner: unknown, repoName: unknown): boolean {
   if (!origin || !owner || !repoName) return false;
@@ -400,6 +412,7 @@ async function prepareFixWorktree(pr: Pr, repoPath: string, workspaceDir: string
       branch: actualBranch && actualBranch !== 'HEAD' ? actualBranch : branchName,
       created: false,
       reused: true,
+      newBranch: false,
       stale: Boolean(pr.headSha && head && head !== String(pr.headSha)),
       dirty: (await getWorktreeChanges(dir)).length > 0,
       commit: head,
@@ -424,6 +437,7 @@ async function prepareFixWorktree(pr: Pr, repoPath: string, workspaceDir: string
     branch: branchName,
     created: true,
     reused: false,
+    newBranch: !branchExists,
     stale: Boolean(pr.headSha && head && head !== String(pr.headSha)),
     dirty: (await getWorktreeChanges(dir)).length > 0,
     commit: head,
@@ -431,7 +445,7 @@ async function prepareFixWorktree(pr: Pr, repoPath: string, workspaceDir: string
     remote: remotes
   };
 }
-async function cleanupAnalysisWorktree(repoPath: string, dir: string): Promise<{ removed: boolean }> {
+export async function cleanupAnalysisWorktree(repoPath: string, dir: string): Promise<{ removed: boolean }> {
   if (!dir) return { removed: false };
   const existing = (await listGitWorktrees(repoPath)).find(item => sameFsPath(item.path, dir));
   if (!existing) return { removed: false };
@@ -440,24 +454,56 @@ async function cleanupAnalysisWorktree(repoPath: string, dir: string): Promise<{
   if (!removed.ok) throw new Error(clipError(removed.error) || `无法移除分析工作区：${dir}`);
   return { removed: true };
 }
-async function cleanupFixWorktree(repoPath: string, fix: Pr): Promise<{ removed: boolean; kept: boolean; branchRemoved: boolean; warning: string }> {
+type FixBranchCleanup = 'safe' | 'keep' | 'force';
+
+async function cleanupFixBranch(repoPath: string, fix: Pr, mode: FixBranchCleanup): Promise<{ branchRemoved: boolean; warning: string }> {
+  const branchName = String(fix?.branch || '');
+  if (!branchName) return { branchRemoved: false, warning: '' };
+  const exists = await gitRun(repoPath, ['show-ref', '--verify', '--quiet', `refs/heads/${branchName}`]);
+  if (!exists.ok) return { branchRemoved: true, warning: '' };
+  const branchBase = String(fix?.branchBase || '');
+  if (mode === 'keep') {
+    let warning = '';
+    if (branchBase) {
+      const unique = await gitRun(repoPath, ['rev-list', '--count', `${branchBase}..${branchName}`]);
+      if (unique.ok && Number(unique.stdout.trim()) > 0) warning = `本地修复分支仍保留：${branchName}`;
+    }
+    return { branchRemoved: false, warning };
+  }
+  if (mode === 'safe') {
+    const unique = branchBase ? await gitRun(repoPath, ['rev-list', '--count', `${branchBase}..${branchName}`]) : null;
+    if (!unique?.ok || Number(unique.stdout.trim()) !== 0) return { branchRemoved: false, warning: `本地修复分支仍保留：${branchName}` };
+  }
+  const deleted = await gitRun(repoPath, ['branch', '-D', branchName]);
+  return deleted.ok
+    ? { branchRemoved: true, warning: '' }
+    : { branchRemoved: false, warning: clipError(deleted.error) || `无法删除本地修复分支：${branchName}` };
+}
+
+export async function cleanupFixWorktree(
+  repoPath: string,
+  fix: Pr,
+  branchMode: FixBranchCleanup = 'safe'
+): Promise<{ removed: boolean; kept: boolean; branchRemoved: boolean; warning: string; dirty: boolean }> {
   const dir = String(fix?.worktreeDir || ''),
-    result = { removed: false, kept: false, branchRemoved: false, warning: '' };
-  if (!dir) return result;
+    result = { removed: false, kept: false, branchRemoved: false, warning: '', dirty: false };
+  if (!dir) return { ...result, ...(await cleanupFixBranch(repoPath, fix, branchMode)) };
   const existing = (await listGitWorktrees(repoPath)).find(item => sameFsPath(item.path, dir));
   if (!existing) {
     if (await pathExists(dir)) {
       result.kept = true;
       result.warning = `修复工作区目录存在但不是当前仓库的 worktree，已保留：${dir}`;
+      return result;
     }
-    return result;
+    return { ...result, ...(await cleanupFixBranch(repoPath, fix, branchMode)) };
   }
   if ((await getWorktreeChanges(dir)).length > 0) {
     result.kept = true;
+    result.dirty = true;
+    result.warning = `修复工作区有未提交修改，已保留：${dir}`;
     return result;
   }
-  const branchName = existing.branch || String(fix.branch || ''),
-    baseCommit = String(fix.baseCommit || '');
+  const branchName = existing.branch || String(fix.branch || '');
   const removed = await gitRun(repoPath, ['worktree', 'remove', '--force', dir], 60000);
   if (!removed.ok) {
     result.kept = true;
@@ -465,18 +511,7 @@ async function cleanupFixWorktree(repoPath: string, fix: Pr): Promise<{ removed:
     return result;
   }
   result.removed = true;
-  if (!branchName) return result;
-  let canDeleteBranch = false;
-  if (baseCommit) {
-    const unique = await gitRun(repoPath, ['rev-list', '--count', `${baseCommit}..${branchName}`]);
-    if (unique.ok && Number(unique.stdout.trim()) === 0) canDeleteBranch = true;
-  }
-  if (canDeleteBranch) {
-    const deleted = await gitRun(repoPath, ['branch', '-D', branchName]);
-    if (deleted.ok) result.branchRemoved = true;
-    else result.warning = clipError(deleted.error) || `无法删除本地修复分支：${branchName}`;
-  } else result.warning = `修复工作区已清理，本地修复分支仍保留：${branchName}`;
-  return result;
+  return { ...result, ...(await cleanupFixBranch(repoPath, { ...fix, branch: branchName }, branchMode)) };
 }
 async function installWorktreeDependencies(dir: string): Promise<{ skipped: boolean; reason?: string; command: string }> {
   const choices: Array<[string, string, string[]]> = [
@@ -499,10 +534,48 @@ async function installWorktreeDependencies(dir: string): Promise<{ skipped: bool
 function normalizeFix(raw: unknown): Pr {
   const source = asRecord(raw),
     fix: Pr = {};
-  for (const key of ['worktreeDir', 'branch', 'sourceBranch', 'sourceRepo', 'remote', 'baseCommit', 'sessionId', 'startedAt', 'installMode', 'installCommand', 'installError'])
+  for (const key of ['worktreeDir', 'branch', 'sourceBranch', 'sourceRepo', 'remote', 'baseCommit', 'branchBase', 'sessionId', 'startedAt', 'installMode', 'installCommand', 'installError'])
     fix[key] = String(source[key] || '');
   for (const key of ['stale', 'dirty', 'reusedWorktree', 'usedLatest']) fix[key] = source[key] === true;
   return fix;
+}
+/** Remove safe worktrees after a PR is closed; merged PRs may force-delete the local fix branch. */
+export async function cleanupClosedWorktrees(pr: Pr, options: { deleteFixBranchOnMerge?: boolean } = {}): Promise<boolean> {
+  if (!pr || (pr.state !== 'merged' && pr.state !== 'closed') || !pr.repoPath || pr.analysis?.status === 'running') return false;
+  const warnings: string[] = [];
+  const analysis = pr.analysis;
+  if (analysis?.worktreeDir) {
+    try {
+      const result = await cleanupAnalysisWorktree(pr.repoPath, analysis.worktreeDir);
+      if (result.removed || !(await pathExists(analysis.worktreeDir))) analysis.worktreeDir = '';
+    } catch (error) {
+      warnings.push(`分析工作区未清理：${messageOf(error)}`);
+    }
+  }
+  const fix = normalizeFix(pr.fix);
+  if (fix.worktreeDir || fix.branch) {
+    const branchMode: FixBranchCleanup = pr.state === 'merged' ? (options.deleteFixBranchOnMerge === false ? 'keep' : 'force') : 'safe';
+    const result = await cleanupFixWorktree(pr.repoPath, fix, branchMode);
+    if (result.removed) {
+      fix.worktreeDir = '';
+      fix.dirty = false;
+      fix.stale = false;
+    }
+    if (result.branchRemoved) {
+      fix.branch = '';
+      fix.branchBase = '';
+      fix.baseCommit = '';
+    }
+    if (result.kept) {
+      fix.dirty = result.dirty;
+      if (!result.warning) warnings.push(`修复工作区已保留：${fix.worktreeDir}`);
+    } else if (fix.worktreeDir && !(await pathExists(fix.worktreeDir))) fix.worktreeDir = '';
+    if (result.warning) warnings.push(result.warning);
+    pr.fix = fix;
+  }
+  pr.cleanupWarning = warnings.join('；');
+  pr.worktreesCleanedAt = new Date().toISOString();
+  return true;
 }
 function normalizeStoredPr(pr: Pr): Pr {
   const raw: any = asRecord(pr?.analysis),
@@ -655,6 +728,7 @@ function summarizePr(pr: Pr): Pr {
     fixSessionId: pr.fix?.sessionId || '',
     fixStale: Boolean(pr.fix?.stale),
     fixDirty: Boolean(pr.fix?.dirty),
+    cleanupWarning: pr.cleanupWarning || '',
     notify: normalizeNotify(pr.notify)
   };
 }
@@ -1100,6 +1174,10 @@ export function apply(ctx: any, config: any): void {
       return false;
     }
     Object.assign(pr, normalizePr(extractPrObject(parsed), pr.repo, pr.number), { error: '' });
+    if (pr.state === 'open') {
+      delete pr.worktreesCleanedAt;
+      pr.cleanupWarning = '';
+    }
     if (pr.fix && pr.fix.baseCommit) pr.fix.stale = Boolean(pr.headSha && pr.fix.baseCommit !== pr.headSha);
     state.authError = '';
     const runsResult = await runGitcode(['actions', 'run', 'list', '-R', pr.repo, '--pr', String(pr.number), '--json'], cwd);
@@ -1120,6 +1198,63 @@ export function apply(ctx: any, config: any): void {
     void maybeNotifyPipeline(pr).catch(error => console.warn('[dsh-pr-tracker] pipeline notification failed:', messageOf(error)));
     return true;
   };
+  const cleanupClosedPr = async (pr: Pr): Promise<void> => {
+    if (analysisJobs.has(pr.key)) return;
+    if (await cleanupClosedWorktrees(pr, { deleteFixBranchOnMerge: currentConfig.deleteFixBranchOnMerge })) await touch();
+  };
+  let orphanSweep: Promise<void> | null = null;
+  const sweepOrphanWorktrees = (): Promise<void> =>
+    orphanSweep ||
+    (orphanSweep = (async () => {
+      const roots = new Set<string>();
+      for (const pr of state.prs) {
+        if (pr.workspaceDir) roots.add(path.resolve(pr.workspaceDir));
+        if (pr.repoPath) roots.add(path.dirname(path.resolve(pr.repoPath)));
+      }
+      if (currentConfig.localRepoRoot) roots.add(path.resolve(currentConfig.localRepoRoot));
+      try {
+        for (const workspace of ctx.workspaceRegistry?.list?.() ?? []) if (workspace?.path) roots.add(path.resolve(String(workspace.path)));
+      } catch {
+        /* workspace registry is optional for the sweep */
+      }
+      const inUse = new Set<string>();
+      for (const pr of state.prs) for (const dir of [pr.analysis?.worktreeDir, pr.fix?.worktreeDir]) if (dir) inUse.add(fsPathKey(dir));
+      for (const root of roots) {
+        const worktreesRoot = path.join(root, '.worktrees');
+        let entries;
+        try {
+          entries = await fsp.readdir(worktreesRoot, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const entry of entries) {
+          const match = /^(.+)-pr(\d+)-(analysis|fix)$/.exec(entry.name);
+          if (!entry.isDirectory() || !match) continue;
+          const dir = path.join(worktreesRoot, entry.name),
+            dirKey = fsPathKey(dir);
+          if (inUse.has(dirKey)) continue;
+          try {
+            const common = await gitRun(dir, ['rev-parse', '--git-common-dir']);
+            if (!common.ok) continue;
+            const commonDir = path.resolve(dir, common.stdout.trim());
+            if (path.basename(commonDir) !== '.git' || !(await pathExists(commonDir))) continue;
+            const repoPath = path.dirname(commonDir),
+              existing = (await listGitWorktrees(repoPath)).find(item => sameFsPath(item.path, dir));
+            if (!existing) continue;
+            if (match[3] === 'analysis') {
+              if (!existing.detached) continue;
+              await cleanupAnalysisWorktree(repoPath, dir);
+            } else {
+              if (!existing.branch || existing.branch !== `pr-fix-${match[1]}-${match[2]}`) continue;
+              const result = await cleanupFixWorktree(repoPath, { worktreeDir: dir, branch: existing.branch });
+              if (result.warning) console.warn(`[dsh-pr-tracker] orphan fix worktree: ${result.warning}`);
+            }
+          } catch (error) {
+            console.warn(`[dsh-pr-tracker] orphan worktree cleanup skipped (${dir}):`, messageOf(error));
+          }
+        }
+      }
+    })());
   const pullComments = async (pr: Pr): Promise<boolean> => {
     await ensurePrLocalPath(pr);
     const now = new Date().toISOString(),
@@ -1326,8 +1461,11 @@ export function apply(ctx: any, config: any): void {
       await ensureLoaded();
       if (isConfigured()) await discoverNewPrs();
       for (const pr of [...state.prs]) {
-        if ((pr.state === 'merged' || pr.state === 'closed') && !force) continue;
-        if (await refreshPr(pr)) await pullComments(pr);
+        const closed = pr.state === 'merged' || pr.state === 'closed';
+        if (!closed || force) {
+          if (await refreshPr(pr)) await pullComments(pr);
+        }
+        if ((pr.state === 'merged' || pr.state === 'closed') && (pr.analysis?.worktreeDir || pr.fix?.worktreeDir || pr.fix?.branch) && (force || !pr.worktreesCleanedAt)) await cleanupClosedPr(pr);
         await persist();
       }
       await touch();
@@ -1337,7 +1475,8 @@ export function apply(ctx: any, config: any): void {
   const pollOnce = async (): Promise<void> => {
     try {
       await ensureLoaded();
-      if (isConfigured()) await refreshAll(false);
+      await sweepOrphanWorktrees();
+      if (isConfigured() && isWithinPollWindow(new Date(), currentConfig.pollWindowStart, currentConfig.pollWindowEnd)) await refreshAll(false);
     } catch (error) {
       console.warn('[dsh-pr-tracker] poll failed:', messageOf(error));
     }
@@ -1382,7 +1521,18 @@ export function apply(ctx: any, config: any): void {
       if (!Number.isFinite(value) || value < 10 || value > 3600) throw new Error('轮询间隔必须在 10 到 3600 秒之间');
       next.pollIntervalSeconds = Math.round(value);
     }
+    if ('pollWindowStart' in body) {
+      if (!isPollWindowTime(body.pollWindowStart)) throw new Error('轮询开始时间格式必须为 HH:mm（例如 08:00）');
+      next.pollWindowStart = body.pollWindowStart;
+    }
+    if ('pollWindowEnd' in body) {
+      if (!isPollWindowTime(body.pollWindowEnd)) throw new Error('轮询结束时间格式必须为 HH:mm（例如 23:59）');
+      next.pollWindowEnd = body.pollWindowEnd;
+    }
+    if (('pollWindowStart' in body || 'pollWindowEnd' in body) && (next.pollWindowStart ?? currentConfig.pollWindowStart) === (next.pollWindowEnd ?? currentConfig.pollWindowEnd))
+      throw new Error('轮询开始时间和结束时间不能相同');
     if ('autoAnalysis' in body) next.autoAnalysis = toBoolean(body.autoAnalysis);
+    if ('deleteFixBranchOnMerge' in body) next.deleteFixBranchOnMerge = toBoolean(body.deleteFixBranchOnMerge);
     if ('analysisTimeoutSeconds' in body) {
       const value = Number(body.analysisTimeoutSeconds);
       if (!Number.isFinite(value) || value < 30 || value > 3600) throw new Error('分析超时必须在 30 到 3600 秒之间');
@@ -1616,8 +1766,8 @@ export function apply(ctx: any, config: any): void {
             const fix = normalizeFix(removed.fix);
             if (fix.worktreeDir) {
               const result = await cleanupFixWorktree(removed.repoPath, fix);
-              if (result.kept) warnings.push(`修复工作区有未提交修改，已保留：${fix.worktreeDir}`);
               if (result.warning) warnings.push(result.warning);
+              if (result.kept && !result.warning) warnings.push(`修复工作区已保留：${fix.worktreeDir}`);
             }
             const analysisDir = removed.analysis?.worktreeDir || '';
             if (analysisDir) {
@@ -1662,6 +1812,7 @@ export function apply(ctx: any, config: any): void {
           sourceRepo: pr.headRepo || pr.repo || previousFix.sourceRepo,
           remote: fixInfo.remote || previousFix.remote,
           baseCommit: fixInfo.commit || previousFix.baseCommit,
+          branchBase: fixInfo.newBranch ? fixInfo.commit : previousFix.branchBase || '',
           stale: Boolean(fixInfo.stale),
           dirty: Boolean(fixInfo.dirty),
           reusedWorktree: Boolean(fixInfo.reused),

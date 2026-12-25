@@ -25,14 +25,17 @@ import {
   isAiReviewPending,
   isAiReviewPendingComment,
   isAnalysisCurrent,
+  isPollWindowTime,
   isPrMergeable,
   isReviewComment,
+  isWithinPollWindow,
   MERGEABLE_CONFIRMATION_MS,
   mergeableNotificationFingerprint,
   needsFixComments,
   normalizeAnalysis,
   normalizeComment,
   normalizePathTemplates,
+  normalizePollWindowTime,
   normalizePr,
   normalizeRun,
   parseJsonLoose,
@@ -46,6 +49,34 @@ import {
   validatePathTemplate,
   worktreeDirName
 } from '../dist/core.js';
+
+test('poll window helpers use inclusive local minutes and handle overnight ranges', () => {
+  assert.equal(isPollWindowTime('08:00'), true);
+  assert.equal(isPollWindowTime('23:59'), true);
+  assert.equal(isPollWindowTime('24:00'), false);
+  assert.equal(isPollWindowTime('8:00'), false);
+  assert.equal(isPollWindowTime(null), false);
+  assert.equal(normalizePollWindowTime(undefined, '08:00'), '08:00');
+  assert.equal(normalizePollWindowTime('bad', '23:59'), '23:59');
+  assert.equal(normalizePollWindowTime('09:30', '08:00'), '09:30');
+
+  const at = (hours, minutes, seconds = 0) => new Date(2026, 11, 25, hours, minutes, seconds);
+  assert.equal(isWithinPollWindow(at(7, 59, 59), '08:00', '23:59'), false);
+  assert.equal(isWithinPollWindow(at(8, 0), '08:00', '23:59'), true);
+  assert.equal(isWithinPollWindow(at(23, 59, 59), '08:00', '23:59'), true);
+  assert.equal(isWithinPollWindow(at(0, 0), '08:00', '23:59'), false);
+
+  assert.equal(isWithinPollWindow(at(22, 59), '23:00', '02:00'), false);
+  assert.equal(isWithinPollWindow(at(23, 0), '23:00', '02:00'), true);
+  assert.equal(isWithinPollWindow(at(0, 0), '23:00', '02:00'), true);
+  assert.equal(isWithinPollWindow(at(2, 0), '23:00', '02:00'), true);
+  assert.equal(isWithinPollWindow(at(2, 1), '23:00', '02:00'), false);
+  assert.equal(isWithinPollWindow(at(12, 0), '23:00', '02:00'), false);
+
+  assert.equal(isWithinPollWindow(at(12, 0), '00:00', '23:59'), true);
+  assert.equal(isWithinPollWindow(at(12, 0), '08:00', '08:00'), true);
+  assert.equal(isWithinPollWindow(at(12, 0), 'bad', '23:59'), true);
+});
 
 test('extractOwnedOpenPrs discovers only new open PRs owned by the authenticated user', () => {
   assert.equal(typeof core.extractOwnedOpenPrs, 'function');

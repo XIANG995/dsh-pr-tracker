@@ -6,7 +6,10 @@
         localPathTemplates:
           - '{baseDir}/{repoName}'
         pollIntervalSeconds: 60
+        pollWindowStart: '08:00'
+        pollWindowEnd: '23:59'
         autoAnalysis: true
+        deleteFixBranchOnMerge: true
         analysisTimeoutSeconds: 600
         analysisModel: ''
         installDependencies: on-demand

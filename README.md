@@ -181,7 +181,7 @@ target = <dsh-pr-tracker 插件目录>
 顶部：
 
 - **上次刷新时间**
-- **配置**：修改本地仓库根目录、目录模板、轮询间隔、自动分析开关、分析模型、分析超时
+- **配置**：修改本地仓库根目录、目录模板、轮询间隔、轮询时段、自动分析开关、分析模型、分析超时
 - **刷新**：立即刷新所有 PR
 - **手动添加**：输入 PR 链接或 `owner/repo#编号`
 
@@ -197,7 +197,7 @@ target = <dsh-pr-tracker 插件目录>
 - **+N 新增**：新增且需修改的意见数量
 - **Agent 分析中**：分析任务运行中
 - **有错误 / 通知发送失败**提示
-- **复制链接**、**删除**按钮（删除记录会同时清理对应本地评论文件）
+- **复制链接**、**删除**按钮（删除记录会清理插件管理的干净 worktree；有未提交修改的目录和含独立提交的修复分支会保留）
 
 ### 4.2 详情页
 
@@ -278,6 +278,8 @@ flowchart LR
 - DSH 会话（分析/修复）的当前目录是已注册的 workspace 目录，因此会出现在对应 workspace 分组下，而不是“未分组”。
 - analysis worktree 位于 `<workspace>/.worktrees/<repo>-pr<N>-analysis`，用于只读分析 PR 源分支提交；重新分析会替换旧 analysis worktree。
 - fix worktree 位于 `<workspace>/.worktrees/<repo>-pr<N>-fix`，分支为 `pr-fix-<repo>-<N>`；创建后保留其中的未提交修改，不会因为重新分析而删除，也不会自动应用到本地仓库工作树。
+- PR 合入或关闭后，插件自动清理可删除的 analysis worktree 和干净的 fix worktree；有未提交修改的 worktree 会保留并在详情页提示。合入的 PR 默认强制删除本地修复分支（`deleteFixBranchOnMerge: true`），关闭该配置时保留；未合入的关闭 PR 仅在确认该修复分支没有独立提交时才删除分支，否则保留分支并提示。
+- 插件启动时会扫描已知 workspace 下符合命名规则的 `.worktrees/<repo>-pr<N>-analysis|fix` 孤儿目录，只清理已没有对应 PR 记录、并且确实属于插件命名与分支规则的干净目录；不会触碰其他 worktree。
 - 重新分析会归档旧分析会话、保留最新分析会话；AI 修复优先复用最新分析会话，其次复用已有修复会话，避免重复创建。
 - 默认不改动本地仓库的工作树、分支和暂存区；所有 PR 代码操作都在 worktree 中完成。
 
@@ -329,7 +331,9 @@ analysis worktree 不安装依赖，也不执行构建/测试。不复制或链�
 - 本地仓库根目录
 - 目录模板
 - 轮询间隔（10–3600 秒）
+- 轮询时段（本机时间 `HH:mm`，默认 `08:00–23:59`；结束早于开始表示跨天，开始与结束不能相同）
 - 自动分析开关（每个 PR 最多自动分析一次，之后仅可手动重新分析）
+- PR 合入后删除本地修复分支（默认开启；关闭后合入时保留分支）
 - 分析超时（30–3600 秒）
 - 分析模型（下拉选择，选项来自当前 DSH 模型目录；不选则使用会话默认模型，仅作用于后台分析会话，不修改默认选择）
 
@@ -340,7 +344,10 @@ analysis worktree 不安装依赖，也不执行构建/测试。不复制或链�
 | `localRepoRoot`          | 空                         | 本地仓库根目录（绝对路径）；必填，未配置时插件不可用                                                     |
 | `localPathTemplates`     | `["{baseDir}/{repoName}"]` | 目录模板，每行一个；支持 `{baseDir}`、`{owner}`、`{repoName}`、`{repo}`                                  |
 | `pollIntervalSeconds`    | `60`                       | 定时刷新间隔（秒），范围 10–3600                                                                         |
+| `pollWindowStart`        | `08:00`                    | 定时刷新时段开始（本机时间 `HH:mm`，包含端点）；旧配置缺失时使用默认值                                    |
+| `pollWindowEnd`          | `23:59`                    | 定时刷新时段结束（本机时间 `HH:mm`，包含端点）；早于开始表示跨天，不能与开始相同                          |
 | `autoAnalysis`           | `true`                     | 拉取评论后是否自动启动 Agent 分析；每个 PR 最多自动分析一次，后续仅手动重新分析                            |
+| `deleteFixBranchOnMerge` | `true`                     | PR 合入后是否强制删除本地修复分支（`pr-fix-*`）；关闭后合入时保留本地修复分支；不影响远端分支；有未提交修改的 worktree 仍会保留 |
 | `analysisTimeoutSeconds` | `600`                      | Agent 分析超时（秒），范围 30–3600                                                                       |
 | `analysisModel`          | 空                         | 可选，后台分析会话使用的模型，格式 `provider/model`；为空时使用当前 DSH 会话默认模型，不影响默认模型设置 |
 | `installDependencies`    | `on-demand`                | 修复 worktree 的依赖安装策略：`on-demand`（按需）、`before-fix`（修复前安装）、`never`（不安装）         |
@@ -354,6 +361,10 @@ analysis worktree 不安装依赖，也不执行构建/测试。不复制或链�
 | `feishu.maxItems`        | `5`                        | 卡片最多展示的失败任务/意见条数（1–20）                                                                  |
 | `feishu.larkCliPath`     | 空                         | 可选，手动指定 `lark-cli` 路径                                                                           |
 | `feishu.timeoutMs`       | `30000`                    | `lark-cli` 调用超时（毫秒），范围 3000–120000                                                            |
+
+轮询时段只限制定时刷新：时段外不会触发新的定时拉取，恢复时也不会补跑；手动“刷新”和已在进行中的请求不受影响。
+
+`deleteFixBranchOnMerge` 仅对已合入（`merged`）的 PR 生效，会在下一次刷新检测到合入后删除本地 `pr-fix-*` 分支；开启时使用强制删除（包括 squash/rebase 合入或本地额外提交）。关闭时合入后保留本地修复分支。未合入的关闭 PR 仍按安全规则清理，有未提交修改的 worktree 始终保留。
 
 目录查找顺序：
 
@@ -432,7 +443,7 @@ localPathTemplates 逐个展开并校验
 <workspace>/.worktrees/<repo>-pr<N>-fix
 ```
 
-analysis worktree 只读、可重建；fix worktree 保留未提交修改。插件不会 checkout/reset/stash 或修改本地仓库的工作树；需要把修复结果带回本地时，由你自行检查 diff 并应用。
+analysis worktree 只读、可重建；fix worktree 保留未提交修改。PR 合入/关闭后，插件只自动清理干净的工作区：有未提交修改的 worktree 会保留并提示，含独立提交的修复分支也会保留。启动时同样清理没有对应 PR 记录的插件命名孤儿目录；不属于插件命名规则的 worktree 一律不动。插件不会 checkout/reset/stash 或修改本地仓库的工作树；需要把修复结果带回本地时，由你自行检查 diff 并应用。
 
 ---
 

@@ -129,6 +129,46 @@
   flex: none;
   width: 100%;
 }
+.dsh-pr-tracker .timeField {
+  flex: none;
+  width: 68px;
+}
+.dsh-pr-tracker .timeInput {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0;
+  width: 100%;
+  padding: 4px 6px;
+}
+.dsh-pr-tracker .timeSegment {
+  width: 2ch;
+  padding: 2px 1px;
+  border-radius: 4px;
+  outline: none;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.dsh-pr-tracker .timeLiteral {
+  padding: 0;
+}
+.dsh-pr-tracker .timeSegment:focus {
+  background: #0969da;
+  color: #fff;
+}
+.dsh-pr-tracker .timeSegment[data-placeholder] {
+  color: var(--dsw-alias-label-secondary, #6e7781);
+}
+.dsh-pr-tracker .timeRange {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.dsh-pr-tracker .timeRangeLabel {
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary, #6e7781);
+}
 .dsh-pr-tracker .textarea {
   width: 100%;
   min-height: 82px;
@@ -678,8 +718,10 @@
 .dsh-pr-tracker .modal {
   width: min(560px, 100%);
   max-height: 85vh;
-  overflow: auto;
-  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
   border: 1px solid var(--dsw-alias-border-secondary, rgba(31, 35, 40, 0.2));
   border-radius: 12px;
   background: var(--dsw-alias-bg-primary, #fff);
@@ -688,11 +730,19 @@
   box-sizing: border-box;
 }
 .dsh-pr-tracker .modalHead {
+  flex: none;
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 10px;
-  margin-bottom: 10px;
+  padding: 14px 18px 10px;
+  border-bottom: 1px solid var(--dsw-alias-border-secondary, rgba(31, 35, 40, 0.12));
+}
+.dsh-pr-tracker .modalBody {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 18px 2px;
 }
 .dsh-pr-tracker .field {
   display: flex;
@@ -710,8 +760,10 @@
   color: var(--dsw-alias-label-secondary, #6e7781);
 }
 .dsh-pr-tracker .modalActions {
+  flex: none;
   display: flex;
   justify-content: flex-end;
   gap: 8px;
-  margin-top: 4px;
+  padding: 12px 18px 14px;
+  border-top: 1px solid var(--dsw-alias-border-secondary, rgba(31, 35, 40, 0.12));
 }

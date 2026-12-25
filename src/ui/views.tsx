@@ -319,6 +319,7 @@ export function TrackerPanel({ t = fallbackT, openSession, loadModelCatalog }: {
                       {pr.needsFixCount && pr.needsFixCount > 0 ? <Badge tone="needs">{`${t('needsFix')} ${pr.needsFixCount}`}</Badge> : null}
                       {pr.newCount && pr.newCount > 0 ? <Badge tone="new">{`+${pr.newCount} ${t('newComments')}`}</Badge> : null}
                       {pr.analysisStatus === 'running' ? <Badge tone="running">{t('analyzing')}</Badge> : null}
+                      {pr.cleanupWarning ? <Badge tone="running">{t('worktreeNeedsCleanup')}</Badge> : null}
                       {pr.notify && ((pr.notify.pipeline && pr.notify.pipeline.error) || (pr.notify.review && pr.notify.review.error)) ? <Badge tone="failed">{t('notifyError')}</Badge> : null}
                       {pr.error ? <Badge tone="failed">{t('stateError')}</Badge> : null}
                     </div>
@@ -735,6 +736,7 @@ function PrDetailView({
           {d.commentsError ? <Banner kind="warn">{d.commentsError}</Banner> : null}
           {d.fixDirty ? <Banner kind="warn">{t('fixWorktreeDirty')}</Banner> : null}
           {d.fixStale ? <Banner kind="warn">{t('fixWorktreeStale')}</Banner> : null}
+          {d.cleanupWarning ? <Banner kind="warn">{d.cleanupWarning}</Banner> : null}
           <section className="section">
             <div className="sectionHead">
               <h2>{`${t('pipelineRuns')} (${shownRuns.length}${runGroups.length > 1 ? `/${runs.length}` : ''})`}</h2>

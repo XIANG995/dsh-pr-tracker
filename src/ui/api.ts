@@ -98,6 +98,7 @@ export interface Pr {
   fixSessionId?: string;
   fixDirty?: boolean;
   fixStale?: boolean;
+  cleanupWarning?: string;
   notify?: Notify;
   pipeline?: { status?: string; updatedAt?: string; error?: string; runs?: Run[] };
   runs?: Run[];
@@ -113,7 +114,10 @@ export interface PublicConfig {
   localRepoRoot?: string;
   localPathTemplates?: string[];
   pollIntervalSeconds?: number;
+  pollWindowStart?: string;
+  pollWindowEnd?: string;
   autoAnalysis?: boolean;
+  deleteFixBranchOnMerge?: boolean;
   analysisTimeoutSeconds?: number;
   analysisModel?: { provider?: string; model?: string } | string | null;
   installDependencies?: string;
