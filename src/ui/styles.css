@@ -481,6 +481,17 @@
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
+.dsh-pr-tracker .infoPathRow {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.dsh-pr-tracker .infoPathText {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .dsh-pr-tracker .section {
   margin-top: 18px;
   padding-top: 14px;

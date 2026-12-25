@@ -203,7 +203,7 @@ target = <dsh-pr-tracker 插件目录>
 
 从上到下通常包括：
 
-1. **基本信息**：标题、状态、分支/目标分支、作者、会话 workspace、本地仓库目录、analysis/fix worktree 路径、修复分支、评论文件、评论拉取时间
+1. **基本信息**：标题、状态、分支/目标分支、作者、会话 workspace、本地仓库目录、analysis/fix worktree 路径、修复分支、评论文件、评论拉取时间；analysis/fix worktree 行提供“删除分析目录”或“删除修复目录和分支”按钮
 2. **操作按钮**：拉取检视意见、复制链接、打开 GitCode、AI 修复所选（不提交）等
 3. **流水线记录**：
    - 按 `head_sha` 分组
@@ -219,7 +219,7 @@ target = <dsh-pr-tracker 插件目录>
    - 已解决的评论显示 **“已解决”**，不会自动标为需修改
 6. **飞书通知状态**：流水线失败、检视意见、可合入通知的最近发送时间与失败原因
 
-分析区会显示 analysis worktree 对应提交、目录是否过期；详情页会在 fix worktree 有未提交修改或未对齐 PR 最新提交时显示提示。
+分析区会显示 analysis worktree 对应提交、目录是否过期；详情页会在 fix worktree 有未提交修改或未对齐 PR 最新提交时显示提示。删除本地内容仅删除插件管理的本地 worktree（修复内容还会删除本地 `pr-fix-*` 分支），不推送、不改动远端分支、PR 记录或会话历史；未提交文件或分支额外提交会在二次确认中显示数量，分析运行中不能删除分析目录。
 
 ---
 
@@ -279,6 +279,7 @@ flowchart LR
 - analysis worktree 位于 `<workspace>/.worktrees/<repo>-pr<N>-analysis`，用于只读分析 PR 源分支提交；重新分析会替换旧 analysis worktree。
 - fix worktree 位于 `<workspace>/.worktrees/<repo>-pr<N>-fix`，分支为 `pr-fix-<repo>-<N>`；创建后保留其中的未提交修改，不会因为重新分析而删除，也不会自动应用到本地仓库工作树。
 - PR 合入或关闭后，插件自动清理可删除的 analysis worktree 和干净的 fix worktree；有未提交修改的 worktree 会保留并在详情页提示。合入的 PR 默认强制删除本地修复分支（`deleteFixBranchOnMerge: true`），关闭该配置时保留；未合入的关闭 PR 仅在确认该修复分支没有独立提交时才删除分支，否则保留分支并提示。
+- 详情页可以手动删除本地内容：“删除分析目录”只删 analysis worktree；“删除修复目录和分支”会删除 fix worktree 和本地修复分支（无论 `deleteFixBranchOnMerge` 如何设置），始终不推送或改动远端。存在未提交修改或分支额外提交时需要二次确认；非当前仓库的 worktree、正被其他 worktree 使用的分支会被拒绝。
 - 插件启动时会扫描已知 workspace 下符合命名规则的 `.worktrees/<repo>-pr<N>-analysis|fix` 孤儿目录，只清理已没有对应 PR 记录、并且确实属于插件命名与分支规则的干净目录；不会触碰其他 worktree。
 - 重新分析会归档旧分析会话、保留最新分析会话；AI 修复优先复用最新分析会话，其次复用已有修复会话，避免重复创建。
 - 默认不改动本地仓库的工作树、分支和暂存区；所有 PR 代码操作都在 worktree 中完成。
@@ -443,7 +444,7 @@ localPathTemplates 逐个展开并校验
 <workspace>/.worktrees/<repo>-pr<N>-fix
 ```
 
-analysis worktree 只读、可重建；fix worktree 保留未提交修改。PR 合入/关闭后，插件只自动清理干净的工作区：有未提交修改的 worktree 会保留并提示，含独立提交的修复分支也会保留。启动时同样清理没有对应 PR 记录的插件命名孤儿目录；不属于插件命名规则的 worktree 一律不动。插件不会 checkout/reset/stash 或修改本地仓库的工作树；需要把修复结果带回本地时，由你自行检查 diff 并应用。
+analysis worktree 只读、可重建；fix worktree 保留未提交修改。PR 合入/关闭后，插件只自动清理干净的工作区：有未提交修改的 worktree 会保留并提示，含独立提交的修复分支也会保留。详情页也可手动删除本地 analysis/fix worktree 和本地修复分支（不推送、不动远端）；风险改动需要二次确认。启动时同样清理没有对应 PR 记录的插件命名孤儿目录；不属于插件命名规则的 worktree 一律不动。插件不会 checkout/reset/stash 或修改本地仓库的工作树；需要把修复结果带回本地时，由你自行检查 diff 并应用。
 
 ---
 

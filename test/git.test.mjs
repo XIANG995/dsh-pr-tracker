@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { cleanupAnalysisWorktree, cleanupClosedWorktrees, cleanupFixWorktree, gitRun, normalizeRuntimeConfig } from '../dist/server.js';
+import { cleanupAnalysisWorktree, cleanupClosedWorktrees, cleanupFixWorktree, deleteLocalResources, gitRun, normalizeRuntimeConfig } from '../dist/server.js';
 
 function makeRepo() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-pr-git-'));
@@ -261,4 +261,181 @@ test('cleanupClosedWorktrees deletes a retained merged fix branch when its workt
   assert.equal(pr.fix.branch, '');
   assert.equal(pr.cleanupWarning, '');
   assert.equal((await gitRun(repo, ['show-ref', '--verify', '--quiet', 'refs/heads/pr-fix-test-15'])).ok, false);
+});
+
+test('deleteLocalResources removes a clean analysis worktree and keeps analysis metadata', async t => {
+  const repo = makeRepo();
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const dir = `${repo}-analysis`;
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const head = (await gitRun(repo, ['rev-parse', 'HEAD'])).stdout.trim();
+  assert.equal((await gitRun(repo, ['worktree', 'add', '--detach', dir, head])).ok, true);
+  const pr = { repoPath: repo, analysis: { status: 'done', worktreeDir: dir, summary: 'keep me' } };
+
+  const result = await deleteLocalResources(pr, 'analysis');
+  assert.equal(result.ok, true);
+  assert.equal(result.removedWorktree, true);
+  assert.equal(pr.analysis.worktreeDir, '');
+  assert.equal(pr.analysis.summary, 'keep me');
+  assert.equal(fs.existsSync(dir), false);
+});
+
+test('deleteLocalResources requires confirmation for a dirty analysis worktree and refuses a running analysis', async t => {
+  const repo = makeRepo();
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const dir = `${repo}-analysis-dirty`;
+  const runningDir = `${repo}-analysis-running`;
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(runningDir, { recursive: true, force: true }));
+  const head = (await gitRun(repo, ['rev-parse', 'HEAD'])).stdout.trim();
+  assert.equal((await gitRun(repo, ['worktree', 'add', '--detach', dir, head])).ok, true);
+  assert.equal((await gitRun(repo, ['worktree', 'add', '--detach', runningDir, head])).ok, true);
+  fs.writeFileSync(path.join(dir, 'dirty.txt'), 'keep until confirmed\n');
+
+  const dirty = { repoPath: repo, analysis: { status: 'done', worktreeDir: dir } };
+  const blocked = await deleteLocalResources(dirty, 'analysis');
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.requiresConfirmation, true);
+  assert.equal(blocked.changedFiles, 1);
+  assert.equal(fs.existsSync(dir), true);
+  const forced = await deleteLocalResources(dirty, 'analysis', { force: true });
+  assert.equal(forced.ok, true);
+  assert.equal(forced.removedWorktree, true);
+  assert.equal(dirty.analysis.worktreeDir, '');
+  assert.equal(fs.existsSync(dir), false);
+
+  const running = { repoPath: repo, analysis: { status: 'running', worktreeDir: runningDir } };
+  const refused = await deleteLocalResources(running, 'analysis');
+  assert.equal(refused.ok, false);
+  assert.match(refused.error, /仍在运行/);
+  assert.equal(running.analysis.worktreeDir, runningDir);
+  assert.equal(fs.existsSync(runningDir), true);
+});
+
+test('deleteLocalResources removes a local fix worktree and branch without touching the remote branch', async t => {
+  const repo = makeRepo();
+  const remote = `${repo}-remote`;
+  const dir = `${repo}-fix`;
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(remote, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const branch = 'pr-fix-test-30';
+  const head = (await gitRun(repo, ['rev-parse', 'HEAD'])).stdout.trim();
+  assert.equal((await gitRun(repo, ['init', '--bare', '-q', remote])).ok, true);
+  assert.equal((await gitRun(repo, ['remote', 'add', 'origin', remote])).ok, true);
+  assert.equal((await gitRun(repo, ['worktree', 'add', '-b', branch, dir, head])).ok, true);
+  fs.writeFileSync(path.join(dir, 'fix.txt'), 'local fix\n');
+  execFileSync('git', ['add', 'fix.txt'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-q', '-m', 'local fix'], { cwd: dir, stdio: 'ignore' });
+  assert.equal((await gitRun(repo, ['push', '-q', 'origin', branch])).ok, true);
+  const pr = { repoPath: repo, fix: { worktreeDir: dir, branch, branchBase: head, sessionId: 'keep me' } };
+
+  const blocked = await deleteLocalResources(pr, 'fix');
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.requiresConfirmation, true);
+  assert.equal(blocked.extraCommits, 1);
+  const result = await deleteLocalResources(pr, 'fix', { force: true });
+  assert.equal(result.ok, true);
+  assert.equal(result.removedWorktree, true);
+  assert.equal(result.removedBranch, true);
+  assert.equal(pr.fix.worktreeDir, '');
+  assert.equal(pr.fix.branch, '');
+  assert.equal(pr.fix.branchBase, '');
+  assert.equal(pr.fix.sessionId, 'keep me');
+  assert.equal(fs.existsSync(dir), false);
+  assert.equal((await gitRun(repo, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`])).ok, false);
+  const remoteRefs = await gitRun(repo, ['ls-remote', '--heads', 'origin', branch]);
+  assert.equal(remoteRefs.ok, true);
+  assert.match(remoteRefs.stdout, new RegExp(`refs/heads/${branch}`));
+});
+
+test('deleteLocalResources requires confirmation for dirty files and extra commits on a fix branch', async t => {
+  const repo = makeRepo();
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const dir = `${repo}-fix-dirty`;
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const branch = 'pr-fix-test-31';
+  const head = (await gitRun(repo, ['rev-parse', 'HEAD'])).stdout.trim();
+  assert.equal((await gitRun(repo, ['worktree', 'add', '-b', branch, dir, head])).ok, true);
+  fs.writeFileSync(path.join(dir, 'committed.txt'), 'committed fix\n');
+  execFileSync('git', ['add', 'committed.txt'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-q', '-m', 'local fix'], { cwd: dir, stdio: 'ignore' });
+  fs.writeFileSync(path.join(dir, 'uncommitted.txt'), 'uncommitted fix\n');
+  const pr = { repoPath: repo, fix: { worktreeDir: dir, branch, branchBase: head } };
+
+  const blocked = await deleteLocalResources(pr, 'fix');
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.requiresConfirmation, true);
+  assert.equal(blocked.changedFiles, 1);
+  assert.equal(blocked.extraCommits, 1);
+  assert.equal(blocked.branch, branch);
+  assert.equal(fs.existsSync(dir), true);
+  assert.equal((await gitRun(repo, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`])).ok, true);
+
+  const forced = await deleteLocalResources(pr, 'fix', { force: true });
+  assert.equal(forced.ok, true);
+  assert.equal(forced.removedWorktree, true);
+  assert.equal(forced.removedBranch, true);
+  assert.equal(pr.fix.worktreeDir, '');
+  assert.equal(pr.fix.branch, '');
+  assert.equal(fs.existsSync(dir), false);
+  assert.equal((await gitRun(repo, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`])).ok, false);
+});
+
+test('deleteLocalResources deletes a retained local fix branch after its worktree is gone', async t => {
+  const repo = makeRepo();
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const dir = `${repo}-fix-gone`;
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const branch = 'pr-fix-test-32';
+  const head = (await gitRun(repo, ['rev-parse', 'HEAD'])).stdout.trim();
+  assert.equal((await gitRun(repo, ['worktree', 'add', '-b', branch, dir, head])).ok, true);
+  assert.equal((await gitRun(repo, ['worktree', 'remove', '--force', dir])).ok, true);
+  const pr = { repoPath: repo, fix: { worktreeDir: dir, branch, branchBase: head } };
+
+  const result = await deleteLocalResources(pr, 'fix');
+  assert.equal(result.ok, true);
+  assert.equal(result.removedWorktree, false);
+  assert.equal(result.removedBranch, true);
+  assert.equal(pr.fix.worktreeDir, '');
+  assert.equal(pr.fix.branch, '');
+  assert.equal((await gitRun(repo, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`])).ok, false);
+});
+
+test('deleteLocalResources refuses paths outside the repo and branches in use', async t => {
+  const repo = makeRepo();
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const foreign = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-pr-foreign-'));
+  t.after(() => fs.rmSync(foreign, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(foreign, 'keep.txt'), 'not a worktree\n');
+
+  const analysis = await deleteLocalResources({ repoPath: repo, analysis: { worktreeDir: foreign } }, 'analysis');
+  assert.equal(analysis.ok, false);
+  assert.match(analysis.error, /不是当前仓库的 worktree/);
+  assert.equal(fs.existsSync(path.join(foreign, 'keep.txt')), true);
+
+  const inUse = await deleteLocalResources({ repoPath: repo, fix: { worktreeDir: '', branch: 'main' } }, 'fix');
+  assert.equal(inUse.ok, false);
+  assert.match(inUse.error, /正在被其他工作区使用/);
+  assert.equal((await gitRun(repo, ['show-ref', '--verify', '--quiet', 'refs/heads/main'])).ok, true);
+});
+
+test('deleteLocalResources clears stale metadata when the worktree and branch are already gone', async t => {
+  const repo = makeRepo();
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const pr = {
+    repoPath: repo,
+    analysis: { worktreeDir: `${repo}-missing-analysis` },
+    fix: { worktreeDir: `${repo}-missing-fix`, branch: 'pr-fix-test-missing', branchBase: 'abc' }
+  };
+
+  const analysis = await deleteLocalResources(pr, 'analysis');
+  assert.equal(analysis.ok, true);
+  assert.equal(analysis.removedWorktree, false);
+  assert.equal(pr.analysis.worktreeDir, '');
+  const fix = await deleteLocalResources(pr, 'fix');
+  assert.equal(fix.ok, true);
+  assert.equal(fix.removedWorktree, false);
+  assert.equal(pr.fix.worktreeDir, '');
+  assert.equal(pr.fix.branch, '');
 });

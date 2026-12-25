@@ -495,6 +495,46 @@ function PrDetailView({
     if (await copyToClipboard(url)) setNotice(t('msg.copied'));
     else setError(t('error.copy'));
   };
+  const deleteLocal = (kind: 'analysis' | 'fix') => {
+    if (!d) return;
+    const path = kind === 'analysis' ? d.analysis?.worktreeDir || '' : d.fixWorktreeDir || '',
+      branch = kind === 'fix' ? d.fixBranch || '' : '';
+    if (!path && !branch) return;
+    const confirmText = [
+      kind === 'analysis' ? t('deleteAnalysisConfirm') : t('deleteFixLocalConfirm'),
+      path ? `${kind === 'analysis' ? t('analysisWorktree') : t('fixWorktree')}: ${path}` : '',
+      branch ? `${t('fixBranch')}: ${branch}` : ''
+    ]
+      .filter(Boolean)
+      .join('\n');
+    if (typeof window !== 'undefined' && typeof window.confirm === 'function' && !window.confirm(confirmText)) return;
+    const request = (force: boolean) => apiRequest('/delete-local', { method: 'POST', body: JSON.stringify({ key: selectedKey, kind, force }) });
+    return runAction(
+      `delete-local:${kind}`,
+      async () => {
+        let data = await request(false);
+        if (data.requiresConfirmation) {
+          const risks = [
+            t('deleteLocalRisk'),
+            Number(data.changedFiles) > 0 ? `${t('deleteLocalChangedFiles')}: ${Number(data.changedFiles)}` : '',
+            Number(data.extraCommits) > 0 ? `${t('deleteLocalExtraCommits')}: ${Number(data.extraCommits)}` : '',
+            path ? `${kind === 'analysis' ? t('analysisWorktree') : t('fixWorktree')}: ${path}` : '',
+            branch ? `${t('fixBranch')}: ${branch}` : ''
+          ]
+            .filter(Boolean)
+            .join('\n');
+          if (typeof window !== 'undefined' && typeof window.confirm === 'function' && !window.confirm(risks)) return { ok: true, cancelled: true };
+          data = await request(true);
+        }
+        return data;
+      },
+      data => {
+        if (data.pr) setDetail(data.pr);
+        if (data.ok && !data.cancelled) setNotice(t('msg.localDeleted'));
+      },
+      t('error.deleteLocal')
+    );
+  };
   const comments = (d && d.comments) || [];
   const visibleComments = showAll ? comments : comments.filter(comment => comment.isReview);
   const fixCount = comments.filter(comment => comment.isAi && comment.isReview && !comment.resolved && comment.decision === 'needs-fix').length;
@@ -721,8 +761,40 @@ function PrDetailView({
             <InfoItem label={t('cwd')}>{d.cwd || '—'}</InfoItem>
             <InfoItem label={t('repoPath')}>{d.repoPath || '—'}</InfoItem>
             <InfoItem label={t('workspaceDir')}>{d.workspaceDir || '—'}</InfoItem>
-            <InfoItem label={t('analysisWorktree')}>{(d.analysis && d.analysis.worktreeDir) || '—'}</InfoItem>
-            <InfoItem label={t('fixWorktree')}>{d.fixWorktreeDir || '—'}</InfoItem>
+            <InfoItem label={t('analysisWorktree')}>
+              <span className="infoPathRow">
+                <span className="infoPathText">{(d.analysis && d.analysis.worktreeDir) || '—'}</span>
+                {d.analysis?.worktreeDir ? (
+                  <button
+                    type="button"
+                    className="smallBtn deleteBtn"
+                    disabled={Boolean(busy) || analysis.status === 'running' || !configured}
+                    onClick={() => {
+                      void deleteLocal('analysis');
+                    }}
+                  >
+                    {busy === 'delete-local:analysis' ? t('deletingLocal') : t('deleteAnalysisDir')}
+                  </button>
+                ) : null}
+              </span>
+            </InfoItem>
+            <InfoItem label={t('fixWorktree')}>
+              <span className="infoPathRow">
+                <span className="infoPathText">{d.fixWorktreeDir || '—'}</span>
+                {d.fixWorktreeDir || d.fixBranch ? (
+                  <button
+                    type="button"
+                    className="smallBtn deleteBtn"
+                    disabled={Boolean(busy) || !configured}
+                    onClick={() => {
+                      void deleteLocal('fix');
+                    }}
+                  >
+                    {busy === 'delete-local:fix' ? t('deletingLocal') : t('deleteFixLocal')}
+                  </button>
+                ) : null}
+              </span>
+            </InfoItem>
             <InfoItem label={t('fixBranch')}>{d.fixBranch || '—'}</InfoItem>
             <InfoItem label={t('fixSession')}>{d.fixSessionId || '—'}</InfoItem>
             <InfoItem label={t('lastUpdated')}>{formatTime(d.lastRefreshedAt)}</InfoItem>

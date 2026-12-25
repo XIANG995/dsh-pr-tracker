@@ -445,11 +445,11 @@ async function prepareFixWorktree(pr: Pr, repoPath: string, workspaceDir: string
     remote: remotes
   };
 }
-export async function cleanupAnalysisWorktree(repoPath: string, dir: string): Promise<{ removed: boolean }> {
+export async function cleanupAnalysisWorktree(repoPath: string, dir: string, options: { force?: boolean } = {}): Promise<{ removed: boolean }> {
   if (!dir) return { removed: false };
   const existing = (await listGitWorktrees(repoPath)).find(item => sameFsPath(item.path, dir));
   if (!existing) return { removed: false };
-  if ((await getWorktreeChanges(dir)).length > 0) throw new Error(`分析工作区存在未提交修改，已保留：${dir}`);
+  if (!options.force && (await getWorktreeChanges(dir)).length > 0) throw new Error(`分析工作区存在未提交修改，已保留：${dir}`);
   const removed = await gitRun(repoPath, ['worktree', 'remove', '--force', dir], 60000);
   if (!removed.ok) throw new Error(clipError(removed.error) || `无法移除分析工作区：${dir}`);
   return { removed: true };
@@ -483,7 +483,8 @@ async function cleanupFixBranch(repoPath: string, fix: Pr, mode: FixBranchCleanu
 export async function cleanupFixWorktree(
   repoPath: string,
   fix: Pr,
-  branchMode: FixBranchCleanup = 'safe'
+  branchMode: FixBranchCleanup = 'safe',
+  options: { force?: boolean } = {}
 ): Promise<{ removed: boolean; kept: boolean; branchRemoved: boolean; warning: string; dirty: boolean }> {
   const dir = String(fix?.worktreeDir || ''),
     result = { removed: false, kept: false, branchRemoved: false, warning: '', dirty: false };
@@ -497,7 +498,7 @@ export async function cleanupFixWorktree(
     }
     return { ...result, ...(await cleanupFixBranch(repoPath, fix, branchMode)) };
   }
-  if ((await getWorktreeChanges(dir)).length > 0) {
+  if (!options.force && (await getWorktreeChanges(dir)).length > 0) {
     result.kept = true;
     result.dirty = true;
     result.warning = `修复工作区有未提交修改，已保留：${dir}`;
@@ -577,6 +578,99 @@ export async function cleanupClosedWorktrees(pr: Pr, options: { deleteFixBranchO
   pr.worktreesCleanedAt = new Date().toISOString();
   return true;
 }
+
+function clearCleanupWarningIfEmpty(pr: Pr): void {
+  if (!pr.analysis?.worktreeDir && !pr.fix?.worktreeDir && !pr.fix?.branch) pr.cleanupWarning = '';
+}
+
+export type LocalDeleteResult = {
+  ok: boolean;
+  removedWorktree: boolean;
+  removedBranch: boolean;
+  changedFiles: number;
+  extraCommits: number;
+  branch: string;
+  requiresConfirmation?: boolean;
+  error?: string;
+};
+
+/** Delete only local plugin-managed resources. This never pushes or touches remote branches. */
+export async function deleteLocalResources(
+  pr: Pr,
+  kind: 'analysis' | 'fix',
+  options: { force?: boolean } = {}
+): Promise<LocalDeleteResult> {
+  const base = { removedWorktree: false, removedBranch: false, changedFiles: 0, extraCommits: 0, branch: '' },
+    repoPath = String(pr?.repoPath || '');
+  if (!repoPath) return { ...base, ok: false, error: '该 PR 没有本地仓库目录' };
+  const worktrees = await listGitWorktrees(repoPath);
+  if (worktrees.length === 0) return { ...base, ok: false, error: `无法读取本地仓库的 worktree 列表：${repoPath}` };
+
+  if (kind === 'analysis') {
+    if (pr.analysis?.status === 'running') return { ...base, ok: false, error: '分析任务仍在运行，无法删除分析目录' };
+    const dir = String(pr.analysis?.worktreeDir || '');
+    if (!dir) return { ...base, ok: true };
+    const existing = worktrees.find(item => sameFsPath(item.path, dir));
+    if (!existing) {
+      if (await pathExists(dir)) return { ...base, ok: false, error: `分析目录存在但不是当前仓库的 worktree，已保留：${dir}` };
+      pr.analysis.worktreeDir = '';
+      clearCleanupWarningIfEmpty(pr);
+      return { ...base, ok: true };
+    }
+    if (sameFsPath(existing.path, repoPath)) return { ...base, ok: false, error: `拒绝删除主仓库目录：${dir}` };
+    const changes = await getWorktreeChanges(dir);
+    if (changes.length > 0 && !options.force) return { ...base, ok: false, requiresConfirmation: true, changedFiles: changes.length };
+    try {
+      await cleanupAnalysisWorktree(repoPath, dir, { force: true });
+    } catch (error) {
+      return { ...base, ok: false, error: messageOf(error) };
+    }
+    pr.analysis.worktreeDir = '';
+    clearCleanupWarningIfEmpty(pr);
+    return { ...base, ok: true, removedWorktree: true, changedFiles: changes.length };
+  }
+
+  const fix = normalizeFix(pr.fix),
+    dir = String(fix.worktreeDir || ''),
+    existing = dir ? worktrees.find(item => sameFsPath(item.path, dir)) : undefined;
+  if (dir && !existing && (await pathExists(dir))) return { ...base, ok: false, error: `修复工作区目录存在但不是当前仓库的 worktree，已保留：${dir}` };
+  if (existing && sameFsPath(existing.path, repoPath)) return { ...base, ok: false, error: `拒绝删除主仓库目录：${dir}` };
+  if (existing?.branch && fix.branch && existing.branch !== fix.branch)
+    return { ...base, ok: false, error: `修复目录当前分支与记录不一致：${existing.branch} != ${fix.branch}` };
+  const branch = String(existing?.branch || fix.branch || '');
+  if (branch) {
+    const owner = worktrees.find(item => item.branch === branch && !(existing && sameFsPath(item.path, existing.path)));
+    if (owner) return { ...base, ok: false, branch, error: `本地修复分支 ${branch} 正在被其他工作区使用：${owner.path}` };
+  }
+  const changes = existing ? await getWorktreeChanges(dir) : [],
+    branchExists = branch ? (await gitRun(repoPath, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`])).ok : false;
+  let extraCommits = 0;
+  if (branchExists) {
+    const count = fix.branchBase
+      ? await gitRun(repoPath, ['rev-list', '--count', `${fix.branchBase}..refs/heads/${branch}`])
+      : await gitRun(repoPath, ['rev-list', '--count', `refs/heads/${branch}`, '--not', '--remotes']);
+    if (count.ok) extraCommits = Number(count.stdout.trim()) || 0;
+  }
+  if (!options.force && (changes.length > 0 || extraCommits > 0))
+    return { ...base, ok: false, requiresConfirmation: true, branch, changedFiles: changes.length, extraCommits };
+  const result = await cleanupFixWorktree(repoPath, fix, 'force', { force: true });
+  if (result.removed || (dir && !existing)) {
+    fix.worktreeDir = '';
+    fix.dirty = false;
+    fix.stale = false;
+  }
+  if (result.branchRemoved) {
+    fix.branch = '';
+    fix.branchBase = '';
+    fix.baseCommit = '';
+  }
+  pr.fix = fix;
+  if (result.warning)
+    return { ...base, ok: false, branch, removedWorktree: result.removed, removedBranch: result.branchRemoved, changedFiles: changes.length, extraCommits, error: result.warning };
+  clearCleanupWarningIfEmpty(pr);
+  return { ...base, ok: true, branch, removedWorktree: result.removed, removedBranch: result.branchRemoved, changedFiles: changes.length, extraCommits };
+}
+
 function normalizeStoredPr(pr: Pr): Pr {
   const raw: any = asRecord(pr?.analysis),
     str = (value: unknown): string => (typeof value === 'string' ? value : '');
@@ -1465,7 +1559,8 @@ export function apply(ctx: any, config: any): void {
         if (!closed || force) {
           if (await refreshPr(pr)) await pullComments(pr);
         }
-        if ((pr.state === 'merged' || pr.state === 'closed') && (pr.analysis?.worktreeDir || pr.fix?.worktreeDir || pr.fix?.branch) && (force || !pr.worktreesCleanedAt)) await cleanupClosedPr(pr);
+        const retryMergedBranch = pr.state === 'merged' && Boolean(pr.fix?.branch) && currentConfig.deleteFixBranchOnMerge !== false;
+        if ((pr.state === 'merged' || pr.state === 'closed') && (pr.analysis?.worktreeDir || pr.fix?.worktreeDir || pr.fix?.branch) && (force || !pr.worktreesCleanedAt || retryMergedBranch)) await cleanupClosedPr(pr);
         await persist();
       }
       await touch();
@@ -1754,6 +1849,17 @@ export function apply(ctx: any, config: any): void {
         await ensurePrLocalPath(pr);
         maybeStartAnalysis(pr, { force: true });
         return send(200, { ok: true, pr: detailPr(pr), state: snapshotState() });
+      }
+      if (route === '/delete-local') {
+        const pr = findPr(),
+          kind = body?.kind === 'analysis' || body?.kind === 'fix' ? body.kind : null;
+        if (!pr) return send(404, { ok: false, error: '未找到该 PR' });
+        if (!kind) return send(400, { ok: false, error: '删除类型必须是 analysis 或 fix' });
+        const before = JSON.stringify(pr),
+          result = await deleteLocalResources(pr, kind, { force: Boolean(body?.force) });
+        if (JSON.stringify(pr) !== before) await touch();
+        const status = result.ok ? 200 : result.requiresConfirmation ? 409 : result.error?.includes('仍在运行') ? 409 : 400;
+        return send(status, { ...result, pr: detailPr(pr), state: snapshotState() });
       }
       if (route === '/delete') {
         const index = state.prs.findIndex(item => item.key === key);
