@@ -1,9 +1,6 @@
-import fsp from 'node:fs/promises';
-import path from 'node:path';
-import { DATA_DIR } from './locations.js';
 import { analysisFingerprint, autoAnalysisUsed, isAiReviewPending, isPrMergeable, normalizeComment } from './core.js';
 import { emptyPipeline, normalizeFix, normalizeNotify, type Pr } from './config.js';
-import { asRecord, messageOf } from './shared/util.js';
+import { asRecord } from './shared/util.js';
 
 export function normalizeStoredPr(pr: Pr): Pr {
   const raw: any = asRecord(pr?.analysis),
@@ -73,7 +70,7 @@ export function normalizeStoredPr(pr: Pr): Pr {
         return { ...normalized, decision, manualDecision: Boolean(comment?.manualDecision), isNew: Boolean(comment?.isNew) };
       })
     : [];
-  const { commentsFile: _legacyCommentsFile, ...restPr } = pr || {},
+  const { ...restPr } = pr || {},
     headRepo = String(pr?.headRepo || pr?.repo || '');
   return {
     ...restPr,
@@ -89,17 +86,6 @@ export function normalizeStoredPr(pr: Pr): Pr {
     analysis,
     notify: normalizeNotify(pr?.notify)
   };
-}
-export async function cleanupLegacyJsonFiles(): Promise<void> {
-  const names = new Set(['state.json', 'state.json.pre-sqlite.bak']);
-  try {
-    for (const name of await fsp.readdir(DATA_DIR)) {
-      if (!names.has(name) && !/^[A-Za-z0-9_.-]+__pr\d+\.json$/.test(name)) continue;
-      await fsp.unlink(path.join(DATA_DIR, name)).catch(() => {});
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') console.warn('[dsh-pr-tracker] cleanup legacy json failed:', messageOf(error));
-  }
 }
 export function summarizePr(pr: Pr): Pr {
   const comments = Array.isArray(pr.comments) ? pr.comments : [],

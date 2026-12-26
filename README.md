@@ -306,19 +306,19 @@ analysis worktree 不安装依赖，也不执行构建/测试。不复制或链�
 
 ## 7. 飞书通知规则
 
-| 事件                                  | 是否发送   | 说明                                                |
-| ------------------------------------- | ---------- | --------------------------------------------------- |
-| 流水线失败                            | 发送       | 单独发送流水线失败卡片，包含失败任务和 Actions 链接 |
-| 流水线成功 / 取消 / 运行中            | 不发送     | 按设计不打扰                                        |
+| 事件                                  | 是否发送   | 说明                                                                                                                                                           |
+| ------------------------------------- | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 流水线失败                            | 发送       | 单独发送流水线失败卡片，包含失败任务和 Actions 链接                                                                                                            |
+| 流水线成功 / 取消 / 运行中            | 不发送     | 按设计不打扰                                                                                                                                                   |
 | PR 满足可合入条件                     | 发送       | 必须同时满足 GitCode `mergeable` 为 `true`（无冲突）、流水线成功、检视意见全部解决、无 AI 检视占位评论；条件稳定至少 30 秒后的下一次拉取仍满足才发送；默认开启 |
-| 条件首次满足但未满 30 秒              | 等待       | 记录首次满足时间；30 秒内任一条件失效（含新提交、新意见、占位评论）则清空，需重新计时 |
-| 仍有 AI 检视占位评论                  | 不发送     | 正文为“🤖 AI 代码检视正在进行中，请稍候…”的 AI 评论视为占位；此期间也不发送检视意见通知 |
-| 同一 PR 的同一 head 提交再次满足      | 不重复发送 | 按 head 去重，即使中途条件变化，未出现新提交也不会重发 |
-| 新提交后再次满足可合入条件            | 发送       | 按 PR 的 head 提交去重，每个提交最多发送一次；新 head 需重新稳定 30 秒 |
-| Agent 分析完成且“需修改”数量 > 0      | 发送       | 单独发送检视意见卡片，包含意见位置、文件链接、建议  |
-| “需修改”数量为 0                      | 不发送     | 没有需要处理的问题                                  |
-| 同一失败任务集合 / 同一需修改意见集合 | 不重复发送 | 通过指纹去重                                        |
-| 发送失败                              | 记录错误   | 约 5 分钟后重试，详情页可查看错误                   |
+| 条件首次满足但未满 30 秒              | 等待       | 记录首次满足时间；30 秒内任一条件失效（含新提交、新意见、占位评论）则清空，需重新计时                                                                          |
+| 仍有 AI 检视占位评论                  | 不发送     | 正文为“🤖 AI 代码检视正在进行中，请稍候…”的 AI 评论视为占位；此期间也不发送检视意见通知                                                                        |
+| 同一 PR 的同一 head 提交再次满足      | 不重复发送 | 按 head 去重，即使中途条件变化，未出现新提交也不会重发                                                                                                         |
+| 新提交后再次满足可合入条件            | 发送       | 按 PR 的 head 提交去重，每个提交最多发送一次；新 head 需重新稳定 30 秒                                                                                         |
+| Agent 分析完成且“需修改”数量 > 0      | 发送       | 单独发送检视意见卡片，包含意见位置、文件链接、建议                                                                                                             |
+| “需修改”数量为 0                      | 不发送     | 没有需要处理的问题                                                                                                                                             |
+| 同一失败任务集合 / 同一需修改意见集合 | 不重复发送 | 通过指纹去重                                                                                                                                                   |
+| 发送失败                              | 记录错误   | 约 5 分钟后重试，详情页可查看错误                                                                                                                              |
 
 通知默认发给 **当前 `lark-cli` 登录的飞书用户**，使用 `bot` 身份私聊发送。
 通知卡片会展示 PR 的完整链接（可右键或长按复制链接地址）；飞书卡片本身不支持“一键写入剪贴板”的按钮。
@@ -340,28 +340,28 @@ analysis worktree 不安装依赖，也不执行构建/测试。不复制或链�
 
 更多配置在插件包 `cordis.patch.yml` 中：
 
-| 配置项                   | 默认值                     | 说明                                                                                                     |
-| ------------------------ | -------------------------- | -------------------------------------------------------------------------------------------------------- |
-| `localRepoRoot`          | 空                         | 本地仓库根目录（绝对路径）；必填，未配置时插件不可用                                                     |
-| `localPathTemplates`     | `["{baseDir}/{repoName}"]` | 目录模板，每行一个；支持 `{baseDir}`、`{owner}`、`{repoName}`、`{repo}`                                  |
-| `pollIntervalSeconds`    | `60`                       | 定时刷新间隔（秒），范围 10–3600                                                                         |
-| `pollWindowStart`        | `08:00`                    | 定时刷新时段开始（本机时间 `HH:mm`，包含端点）；旧配置缺失时使用默认值                                    |
-| `pollWindowEnd`          | `23:59`                    | 定时刷新时段结束（本机时间 `HH:mm`，包含端点）；早于开始表示跨天，不能与开始相同                          |
-| `autoAnalysis`           | `true`                     | 拉取评论后是否自动启动 Agent 分析；每个 PR 最多自动分析一次，后续仅手动重新分析                            |
-| `deleteFixBranchOnMerge` | `true`                     | PR 合入后是否强制删除本地修复分支（`pr-fix-*`）；关闭后合入时保留本地修复分支；不影响远端分支；有未提交修改的 worktree 仍会保留 |
-| `analysisTimeoutSeconds` | `600`                      | Agent 分析超时（秒），范围 30–3600                                                                       |
-| `analysisModel`          | 空                         | 可选，后台分析会话使用的模型，格式 `provider/model`；为空时使用当前 DSH 会话默认模型，不影响默认模型设置 |
-| `installDependencies`    | `on-demand`                | 修复 worktree 的依赖安装策略：`on-demand`（按需）、`before-fix`（修复前安装）、`never`（不安装）         |
-| `feishu.enabled`         | `false`                    | 是否启用飞书通知（插件配置中可开启）                                                                     |
-| `feishu.recipient`       | `current-user`             | 接收人；`current-user` 表示动态获取当前 lark-cli 用户                                                    |
-| `feishu.userId`          | 空                         | 可选，固定接收人 `open_id`（`ou_...`）                                                                   |
-| `feishu.identity`        | `bot`                      | 发送身份：`bot` 或 `user`                                                                                |
-| `feishu.notifyPipeline`  | `true`                     | 是否发送流水线失败通知                                                                                   |
-| `feishu.notifyReview`    | `true`                     | 是否发送检视意见需修改通知                                                                               |
+| 配置项                   | 默认值                     | 说明                                                                                                                                                         |
+| ------------------------ | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `localRepoRoot`          | 空                         | 本地仓库根目录（绝对路径）；必填，未配置时插件不可用                                                                                                         |
+| `localPathTemplates`     | `["{baseDir}/{repoName}"]` | 目录模板，每行一个；支持 `{baseDir}`、`{owner}`、`{repoName}`、`{repo}`                                                                                      |
+| `pollIntervalSeconds`    | `60`                       | 定时刷新间隔（秒），范围 10–3600                                                                                                                             |
+| `pollWindowStart`        | `08:00`                    | 定时刷新时段开始（本机时间 `HH:mm`，包含端点）；旧配置缺失时使用默认值                                                                                       |
+| `pollWindowEnd`          | `23:59`                    | 定时刷新时段结束（本机时间 `HH:mm`，包含端点）；早于开始表示跨天，不能与开始相同                                                                             |
+| `autoAnalysis`           | `true`                     | 拉取评论后是否自动启动 Agent 分析；每个 PR 最多自动分析一次，后续仅手动重新分析                                                                              |
+| `deleteFixBranchOnMerge` | `true`                     | PR 合入后是否强制删除本地修复分支（`pr-fix-*`）；关闭后合入时保留本地修复分支；不影响远端分支；有未提交修改的 worktree 仍会保留                              |
+| `analysisTimeoutSeconds` | `600`                      | Agent 分析超时（秒），范围 30–3600                                                                                                                           |
+| `analysisModel`          | 空                         | 可选，后台分析会话使用的模型，格式 `provider/model`；为空时使用当前 DSH 会话默认模型，不影响默认模型设置                                                     |
+| `installDependencies`    | `on-demand`                | 修复 worktree 的依赖安装策略：`on-demand`（按需）、`before-fix`（修复前安装）、`never`（不安装）                                                             |
+| `feishu.enabled`         | `false`                    | 是否启用飞书通知（插件配置中可开启）                                                                                                                         |
+| `feishu.recipient`       | `current-user`             | 接收人；`current-user` 表示动态获取当前 lark-cli 用户                                                                                                        |
+| `feishu.userId`          | 空                         | 可选，固定接收人 `open_id`（`ou_...`）                                                                                                                       |
+| `feishu.identity`        | `bot`                      | 发送身份：`bot` 或 `user`                                                                                                                                    |
+| `feishu.notifyPipeline`  | `true`                     | 是否发送流水线失败通知                                                                                                                                       |
+| `feishu.notifyReview`    | `true`                     | 是否发送检视意见需修改通知                                                                                                                                   |
 | `feishu.notifyMergeable` | `true`                     | 是否在 PR 同时满足 GitCode `mergeable` 为 `true`、流水线成功、检视意见全部解决、无 AI 检视占位评论，且条件稳定至少 30 秒时发送可合入通知（按 head 提交去重） |
-| `feishu.maxItems`        | `5`                        | 卡片最多展示的失败任务/意见条数（1–20）                                                                  |
-| `feishu.larkCliPath`     | 空                         | 可选，手动指定 `lark-cli` 路径                                                                           |
-| `feishu.timeoutMs`       | `30000`                    | `lark-cli` 调用超时（毫秒），范围 3000–120000                                                            |
+| `feishu.maxItems`        | `5`                        | 卡片最多展示的失败任务/意见条数（1–20）                                                                                                                      |
+| `feishu.larkCliPath`     | 空                         | 可选，手动指定 `lark-cli` 路径                                                                                                                               |
+| `feishu.timeoutMs`       | `30000`                    | `lark-cli` 调用超时（毫秒），范围 3000–120000                                                                                                                |
 
 轮询时段只限制定时刷新：时段外不会触发新的定时拉取，恢复时也不会补跑；手动“刷新”和已在进行中的请求不受影响。
 
@@ -453,7 +453,7 @@ analysis worktree 只读、可重建；fix worktree 保留未提交修改。PR �
 ```text
 dsh-pr-tracker/
 ├─ data/
-│  ├─ pr-tracker.db                      # 主存储：SQLite 数据库（tracker_state 单表单文档）
+│  ├─ pr-tracker.db                      # 主存储：SQLite 数据库（规范化数据表）
 │  └─ config.json                        # 列表页“配置”保存的覆盖配置（首次保存后生成）
 ├─ src/
 │  ├─ server.ts                          # 兼容导出：宿主加载 apply/inject，包入口保持不变
@@ -465,19 +465,24 @@ dsh-pr-tracker/
 │  ├─ shared/                            # 前后端契约 schema、串行队列、按 key 锁与工具
 │  ├─ config.ts / schema.ts / types.ts   # 配置归一化、边界校验与内部类型
 │  ├─ core.ts                            # 向后兼容的领域规则汇总导出
-│  ├─ store.ts / locations.ts            # SQLite 单文档存储、旧表迁移与数据位置
+│  ├─ store.ts / locations.ts            # 存储入口、事务与数据位置
+│  ├─ storage/schema.ts / database.ts    # 规范化表结构、实体行映射与读写
 │  ├─ client.tsx / ui/                   # React Query + React Hook Form
 │  │  ├─ api.ts                          # 前端 API 客户端
 │  │  └─ pr/                             # 列表、详情、分析/评论/流水线分区、hooks 与 helpers
 │  └─ vite-env.d.ts                      # CSS / SVG 资源类型声明
-├─ test/                                 # node:test：契约、领域/应用、存储迁移、生命周期与并发
+├─ test/                                 # node:test：契约、领域/应用、存储、生命周期与并发
 ├─ dist/                                 # npm run build 生成的宿主与面板入口
 └─ package.json / tsconfig.*.json / vite.config.js
 ```
 
 运行时会在对应 DSH workspace 下使用 `.worktrees/<repo>-pr<N>-analysis` 与 `.worktrees/<repo>-pr<N>-fix`。
 
-> 主存储为 `pr-tracker.db`。首次打开旧版数据库时，会先在同目录生成 `*.pre-json-*.bak` 备份，再把旧关系表一次性迁移到 `tracker_state` 中的单份 JSON 文档；旧表保留但不再读写。旧版本留下的 `state.json` 和单 PR 评论 JSON 文件只在首次升级时读取并一次性迁移进数据库，迁移成功后自动删除，之后不再生成 JSON 数据文件。配置仍保存在 `config.json` / `cordis.patch.yml` 中，不写入数据库。
+> 主存储为 `pr-tracker.db`。PR、修复工作区、流水线、运行记录、评论、分析、分析项和通知状态分别保存在 `tracker_prs`、`tracker_fixes`、`tracker_pipelines`、`tracker_pipeline_runs`、`tracker_comments`、`tracker_analysis`、`tracker_analysis_items`、`tracker_notifications` 表，字段是可直接查询的列。`extra_json` 只保存单个实体上尚未建模的扩展字段，`null_fields_json` 只记录该行哪些列显式存的是 `null`（SQL NULL 本身无法区分“null”与“字段未提供”）；二者都不保存整份状态。评论的 `diffPosition` 因本身是结构化对象也以 JSON 列保存。
+>
+> 每次保存先校验完整状态，再在一个事务里按表核对：只插入或更新实际变化的行、只删除消失的行，未变化的数据不会被重写；父表删除会通过外键级联清理子表。
+>
+> 主存储使用规范化表结构（`storageVersion=3`），数据保存在 `pr-tracker.db`。打开缺少规范化表的非空 SQLite 库（或版本标记不符的库）会直接报错并保留原文件，需自行备份后删除数据库再重新启动。配置保存在 `config.json` / `cordis.patch.yml` 中，不写入数据库。
 
 ---
 
@@ -491,7 +496,7 @@ npm run build
 npm test
 ```
 
-`npm run check` 执行服务端与客户端 TypeScript 类型检查；`npm run build` 生成 `dist/`；`npm test` 会先检查并构建，再运行全部测试；`npm run verify` 是等同的验收入口。测试覆盖 PR 输出解析（含 `--json`）、PR/流水线/评论归一化、AI 意见过滤与判定、修复指令生成、飞书卡片与通知指纹、目录模板和本地路径、存储迁移，以及真实运行时边界（SQLite、HTTP、监听并发、关闭排空）和通知服务的可控时钟/异步并发回归。
+`npm run check` 执行服务端与客户端 TypeScript 类型检查；`npm run build` 生成 `dist/`；`npm test` 会先检查并构建，再运行全部测试；`npm run verify` 是等同的验收入口。测试覆盖 PR 输出解析（含 `--json`）、PR/流水线/评论归一化、AI 意见过滤与判定、修复指令生成、飞书卡片与通知指纹、目录模板和本地路径、规范化存储（仅更新变更行、事务回滚、重开与替换）、非当前表结构的数据库拒绝并保留原文件，以及真实运行时边界（SQLite、HTTP、监听并发、关闭排空）和通知服务的可控时钟/异步并发回归。
 
 ### 11.1 并发与一致性边界
 

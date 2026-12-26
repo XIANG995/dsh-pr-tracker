@@ -153,8 +153,98 @@ test('SQLite store keeps data after reopening and supports replacement', () => {
   assert.equal(second.count('pipeline_runs'), 0);
   assert.equal(second.count('comments'), 0);
   assert.equal(second.loadState().updatedAt, next.updatedAt);
-  second.setMeta('jsonMigrationDone', '1');
-  assert.equal(second.getMeta('jsonMigrationDone'), '1');
+  second.setMeta('customFlag', '1');
+  assert.equal(second.getMeta('customFlag'), '1');
   second.close();
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('SQLite store distinguishes an explicit null from an omitted field', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-pr-store-null-'));
+  const dbPath = path.join(dir, 'pr-tracker.db');
+  const store = openStore(dbPath);
+  t.after(() => {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const state = sampleState();
+  state.prs[0].comments[0].line = null;
+  delete state.prs[0].comments[1].line;
+  store.saveState(state);
+  const comments = store.loadState().prs[0].comments;
+  assert.equal(comments[0].line, null);
+  assert.ok(Object.hasOwn(comments[0], 'line'));
+  assert.ok(!Object.hasOwn(comments[1], 'line'));
+  assert.ok(!Object.hasOwn(comments[1], 'suggestion'));
+});
+
+test('saveState writes only changed rows and deletes only vanished children', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-pr-store-incremental-'));
+  const dbPath = path.join(dir, 'pr-tracker.db');
+  const store = openStore(dbPath);
+  t.after(() => {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const initial = sampleState();
+  const second = structuredClone(initial.prs[0]);
+  second.key = 'example/repo#262';
+  second.number = 262;
+  second.title = 'feat: untouched';
+  initial.prs.push(second);
+  store.saveState(initial);
+
+  store.db.exec(`
+    CREATE TABLE write_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tbl TEXT NOT NULL, op TEXT NOT NULL);
+    CREATE TRIGGER pr_ins AFTER INSERT ON tracker_prs BEGIN INSERT INTO write_log(tbl, op) VALUES ('tracker_prs', 'INSERT'); END;
+    CREATE TRIGGER pr_upd AFTER UPDATE ON tracker_prs BEGIN INSERT INTO write_log(tbl, op) VALUES ('tracker_prs', 'UPDATE'); END;
+    CREATE TRIGGER pr_del AFTER DELETE ON tracker_prs BEGIN INSERT INTO write_log(tbl, op) VALUES ('tracker_prs', 'DELETE'); END;
+    CREATE TRIGGER runs_del AFTER DELETE ON tracker_pipeline_runs BEGIN INSERT INTO write_log(tbl, op) VALUES ('tracker_pipeline_runs', 'DELETE'); END;
+    CREATE TRIGGER comments_del AFTER DELETE ON tracker_comments BEGIN INSERT INTO write_log(tbl, op) VALUES ('tracker_comments', 'DELETE'); END;
+    CREATE TRIGGER fix_upd AFTER UPDATE ON tracker_fixes BEGIN INSERT INTO write_log(tbl, op) VALUES ('tracker_fixes', 'UPDATE'); END;
+    CREATE TRIGGER analysis_upd AFTER UPDATE ON tracker_analysis BEGIN INSERT INTO write_log(tbl, op) VALUES ('tracker_analysis', 'UPDATE'); END;
+    CREATE TRIGGER notify_upd AFTER UPDATE ON tracker_notifications BEGIN INSERT INTO write_log(tbl, op) VALUES ('tracker_notifications', 'UPDATE'); END;
+  `);
+
+  const next = structuredClone(initial);
+  next.prs[0].title = 'feat: renamed';
+  next.prs[0].pipeline.runs = next.prs[0].pipeline.runs.slice(0, 1);
+  next.prs[0].comments = next.prs[0].comments.slice(0, 1);
+  store.saveState(next);
+
+  const changes = store.db
+    .prepare('SELECT tbl, op FROM write_log ORDER BY seq')
+    .all()
+    .map(({ tbl, op }) => `${tbl}:${op}`);
+  assert.deepEqual(changes, ['tracker_prs:UPDATE', 'tracker_pipeline_runs:DELETE', 'tracker_comments:DELETE']);
+  assert.equal(store.loadState().prs[0].title, 'feat: renamed');
+  assert.equal(store.loadState().prs[1].title, 'feat: untouched');
+  assert.equal(store.db.prepare('SELECT count(*) AS n FROM tracker_pipeline_runs WHERE pr_key = ?').get(second.key).n, 2);
+});
+
+test('a failed normalized save rolls back parent and child changes together', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-pr-store-rollback-'));
+  const dbPath = path.join(dir, 'pr-tracker.db');
+  const store = openStore(dbPath);
+  t.after(() => {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const before = sampleState();
+  store.saveState(before);
+  store.db.exec(`
+    CREATE TRIGGER reject_bad_comment BEFORE INSERT ON tracker_comments
+    WHEN NEW.body = 'reject this save'
+    BEGIN SELECT RAISE(ABORT, 'rejected by test trigger'); END;
+  `);
+
+  const bad = structuredClone(before);
+  bad.prs[0].title = 'must be rolled back';
+  bad.prs[0].comments.push({ id: 'c3', body: 'reject this save', type: 'discussion', decision: 'pending', isNew: true });
+  assert.throws(() => store.saveState(bad), /rejected by test trigger/);
+  assert.deepEqual(store.loadState(), before);
+
+  assert.throws(() => store.saveState({ prs: [{ title: 'no key' }], authError: '', updatedAt: '' }));
+  assert.deepEqual(store.loadState(), before);
 });

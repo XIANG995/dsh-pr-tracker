@@ -31,11 +31,17 @@ export function normalizePrState(raw: unknown, obj: unknown = {}): string {
 export function normalizePr(raw: unknown, repo: unknown, number: unknown): NormalizedPr {
   const obj = rec(raw),
     [owner = ''] = str(repo).split('/');
+  // Already-normalized views use flat `branch` / `base` strings, while raw
+  // GitCode payloads use `base` as an object. Only accept flat string aliases.
+  const normalizedBranch = prop(obj, 'branch'),
+    normalizedBase = prop(obj, 'base');
   const branch =
+    (typeof normalizedBranch === 'string' && normalizedBranch.trim() ? normalizedBranch : undefined) ??
     field(obj, ['headRefName', 'head_ref_name', 'head_branch', 'sourceBranch', 'source_branch', 'source_branch_name']) ??
     deepFirst(obj, ['head.ref', 'head.name', 'head.label', 'sourceBranch.name']) ??
     '';
   const base =
+    (typeof normalizedBase === 'string' && normalizedBase.trim() ? normalizedBase : undefined) ??
     field(obj, ['baseRefName', 'base_ref_name', 'base_branch', 'targetBranch', 'target_branch', 'target_branch_name']) ??
     deepFirst(obj, ['base.ref', 'base.name', 'base.label', 'targetBranch.name']) ??
     '';
@@ -43,7 +49,7 @@ export function normalizePr(raw: unknown, repo: unknown, number: unknown): Norma
     author = typeof authorRaw === 'string' ? authorRaw : (field(authorRaw, ['login', 'name', 'username', 'nickname']) ?? '');
   const headSha = deepFirst(obj, ['head.sha', 'headSha', 'head_sha', 'sha']) ?? '',
     headRepoField = prop(prop(obj, 'head'), 'repo'),
-    platformMergeable = prop(obj, 'mergeable');
+    platformMergeable = prop(obj, 'mergeable') ?? prop(obj, 'platformMergeable');
   const headRepoObj = isObject(headRepoField)
     ? headRepoField
     : isObject(prop(obj, 'sourceRepo'))
@@ -51,8 +57,11 @@ export function normalizePr(raw: unknown, repo: unknown, number: unknown): Norma
       : isObject(prop(obj, 'source_repo'))
         ? (prop(obj, 'source_repo') as Obj)
         : null;
+  const normalizedHeadRepo = prop(obj, 'headRepo');
   let headRepo = String(
-    field(headRepoObj, ['full_name', 'fullName', 'path_with_namespace', 'name_with_namespace', 'repoPath', 'repo_path']) ?? (typeof headRepoField === 'string' ? headRepoField : '')
+    field(headRepoObj, ['full_name', 'fullName', 'path_with_namespace', 'name_with_namespace', 'repoPath', 'repo_path']) ??
+      (typeof normalizedHeadRepo === 'string' && normalizedHeadRepo.trim() ? normalizedHeadRepo : undefined) ??
+      (typeof headRepoField === 'string' ? headRepoField : '')
   ).trim();
   let headOwner = String(
     deepFirst(headRepoObj, ['owner.login', 'owner.username', 'owner.name', 'namespace.path']) ??
@@ -64,7 +73,9 @@ export function normalizePr(raw: unknown, repo: unknown, number: unknown): Norma
         'head.owner.login',
         'head.owner.username',
         'sourceRepo.owner.login',
-        'source_repo.owner.login'
+        'source_repo.owner.login',
+        'headOwner',
+        'head_owner'
       ]) ??
       ''
   ).trim();
@@ -90,6 +101,8 @@ export function normalizePr(raw: unknown, repo: unknown, number: unknown): Norma
         'headRepo.html_url',
         'head_repo.html_url',
         'head_repo.clone_url',
+        'headRepoUrl',
+        'head_repo_url',
         'sourceRepo.html_url',
         'source_repo.html_url',
         'sourceRepo.clone_url',
@@ -107,7 +120,7 @@ export function normalizePr(raw: unknown, repo: unknown, number: unknown): Norma
     headRepo,
     headOwner,
     headRepoUrl,
-    pipelineHint: normalizePipelineHint(field(obj, ['pipelineStatus', 'pipeline_status', 'ciStatus', 'ci_status', 'checksStatus', 'checks_status', 'pipeline', 'checks'])),
+    pipelineHint: normalizePipelineHint(field(obj, ['pipelineHint', 'pipelineStatus', 'pipeline_status', 'ciStatus', 'ci_status', 'checksStatus', 'checks_status', 'pipeline', 'checks'])),
     platformMergeable: typeof platformMergeable === 'boolean' ? platformMergeable : null
   };
 }

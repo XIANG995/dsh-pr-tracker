@@ -3,24 +3,82 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 // Domain rules
-import { analysisFingerprint, assistantTextFromRecords, attachFileLinks, autoAnalysisUsed, buildAnalysisPrompt, buildFixPrompt, expandPathTemplate, extractAnalysisFromRecords, extractOwnedOpenPrs, extractPrCreates, extractPrObject, findArrayWith, isAnalysisCurrent, isPollWindowTime, isReviewComment, isWithinPollWindow, mergeDiscoveryRepos, normalizeAnalysis, normalizeComment, normalizePathTemplates, normalizePollWindowTime, normalizePr, normalizeRun, parseGitCodeLogin, parseJsonLoose, parsePrRef, readSessionToolResult, reviewNotificationFingerprint, summarizePipelineForHead, syncAnalysisDecisions, validatePathTemplate, worktreeDirName } from './core.js';
+import {
+  analysisFingerprint,
+  assistantTextFromRecords,
+  attachFileLinks,
+  autoAnalysisUsed,
+  buildAnalysisPrompt,
+  buildFixPrompt,
+  expandPathTemplate,
+  extractAnalysisFromRecords,
+  extractOwnedOpenPrs,
+  extractPrCreates,
+  extractPrObject,
+  findArrayWith,
+  isAnalysisCurrent,
+  isPollWindowTime,
+  isReviewComment,
+  isWithinPollWindow,
+  mergeDiscoveryRepos,
+  normalizeAnalysis,
+  normalizeComment,
+  normalizePathTemplates,
+  normalizePollWindowTime,
+  normalizePr,
+  normalizeRun,
+  parseGitCodeLogin,
+  parseJsonLoose,
+  parsePrRef,
+  readSessionToolResult,
+  reviewNotificationFingerprint,
+  summarizePipelineForHead,
+  syncAnalysisDecisions,
+  validatePathTemplate,
+  worktreeDirName
+} from './core.js';
 import { openStore, type TrackerStore } from './store.js';
-import { API_PATH, DB_FILE, CONFIG_FILE, DATA_DIR, STATE_FILE } from './locations.js';
+import { API_PATH, DB_FILE, CONFIG_FILE, DATA_DIR } from './locations.js';
 import { asRecord, messageOf, sleep, toBoolean } from './shared/util.js';
 import { SerialQueue } from './shared/serial-queue.js';
 import { KeyedLock } from './shared/keyed-lock.js';
 import { AUTH_MESSAGE, cleanError, collectText, runGitcode, runProcess } from './adapters/process.js';
 import { fsPathKey, isPathWithin, pathExists, repoUrlMatches, sameFsPath } from './adapters/paths.js';
-import { normalizeRuntimeConfig, normalizeFeishuConfig, normalizeFix, normalizeNotify, emptyAnalysis, normalizeAnalysisModel, createPrRecord, INSTALL_MODES, type NotifyState, type RuntimeConfig } from './config.js';
-import { cleanupAnalysisWorktree, cleanupClosedWorktrees, cleanupFixWorktree, deleteLocalResources, gitRun, installWorktreeDependencies, listGitWorktrees, prepareAnalysisWorktree, prepareFixWorktree, readGitRemotes } from './adapters/git.js';
+import {
+  normalizeRuntimeConfig,
+  normalizeFeishuConfig,
+  normalizeFix,
+  normalizeNotify,
+  emptyAnalysis,
+  normalizeAnalysisModel,
+  createPrRecord,
+  INSTALL_MODES,
+  type NotifyState,
+  type RuntimeConfig
+} from './config.js';
+import {
+  cleanupAnalysisWorktree,
+  cleanupClosedWorktrees,
+  cleanupFixWorktree,
+  deleteLocalResources,
+  gitRun,
+  installWorktreeDependencies,
+  listGitWorktrees,
+  prepareAnalysisWorktree,
+  prepareFixWorktree,
+  readGitRemotes
+} from './adapters/git.js';
 import { fetchPrFiles } from './adapters/gitcode.js';
-import { cleanupLegacyJsonFiles, detailPr, normalizeStoredPr, summarizePr } from './presenters.js';
+import { detailPr, normalizeStoredPr, summarizePr } from './presenters.js';
 import { createLarkGateway } from './adapters/lark.js';
 import { createRequestHandler } from './server/routes.js';
 import { NotificationService } from './application/notification-service.js';
 import type { NotificationKind } from './application/notification-attempts.js';
 import type { Pr } from './types.js';
-const templateListField = z.preprocess(value => { const list = Array.isArray(value) ? value : typeof value === 'string' ? value.split(/\r?\n/) : []; return list.map(item => String(item ?? '').trim()).filter(Boolean); }, z.array(z.string()));
+const templateListField = z.preprocess(value => {
+  const list = Array.isArray(value) ? value : typeof value === 'string' ? value.split(/\r?\n/) : [];
+  return list.map(item => String(item ?? '').trim()).filter(Boolean);
+}, z.array(z.string()));
 export const inject = ['webServer', 'timer', 'sessionController', 'workspaceRegistry', 'tools', 'agents', 'llm'];
 export function apply(ctx: any, config: any): void {
   const baseConfig = normalizeRuntimeConfig(config);
@@ -87,9 +145,7 @@ export function apply(ctx: any, config: any): void {
   // Persist an immutable snapshot in call order. Async writers can never race this snapshot.
   const persist = (): Promise<void> => {
     const snapshot = structuredClone({ prs: state.prs, authError: state.authError, updatedAt: state.updatedAt });
-    persistChain = persistChain
-      .then(() => ensureStore().saveState(snapshot as any))
-      .catch(error => console.warn('[dsh-pr-tracker] save state failed:', messageOf(error)));
+    persistChain = persistChain.then(() => ensureStore().saveState(snapshot as any)).catch(error => console.warn('[dsh-pr-tracker] save state failed:', messageOf(error)));
     return persistChain;
   };
   const touch = async (): Promise<void> => {
@@ -105,50 +161,7 @@ export function apply(ctx: any, config: any): void {
     (loadPromise = (async () => {
       await ensureConfigLoaded();
       const db = ensureStore();
-      let loaded: any = db.loadState();
-      const migrated = db.getMeta('jsonMigrationDone') === '1';
-      let cleanupJson = migrated;
-      if (!migrated) {
-        let migrationOk = true;
-        if (db.count('prs') === 0) {
-          try {
-            const parsed: any = JSON.parse(await fsp.readFile(STATE_FILE, 'utf8')),
-              legacyPrs: any[] = Array.isArray(parsed?.prs) ? parsed.prs : [];
-            for (const item of legacyPrs) {
-              if (Array.isArray(item?.comments) && item.comments.length > 0) continue;
-              try {
-                const owner = String(item?.owner || String(item?.repo || '').split('/')[0] || ''),
-                  repoName = String(item?.repoName || String(item?.repo || '').split('/')[1] || '');
-                const file = path.join(DATA_DIR, `${owner}__${repoName}__pr${item?.number}.json`),
-                  commentsParsed: any = JSON.parse(await fsp.readFile(file, 'utf8'));
-                if (Array.isArray(commentsParsed?.comments) && commentsParsed.comments.length > 0) {
-                  item.comments = commentsParsed.comments;
-                  item.commentsFile = file;
-                }
-              } catch {
-                /* comments export file is optional */
-              }
-            }
-            loaded = {
-              prs: legacyPrs.map(normalizeStoredPr),
-              authError: typeof parsed?.authError === 'string' ? parsed.authError : '',
-              updatedAt: typeof parsed?.updatedAt === 'string' ? parsed.updatedAt : ''
-            };
-            db.saveState(loaded);
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-              migrationOk = false;
-              console.warn('[dsh-pr-tracker] migrate state failed:', messageOf(error));
-            }
-          }
-        }
-        if (migrationOk) {
-          db.setMeta('jsonMigrationDone', '1');
-          cleanupJson = true;
-        }
-        loaded = db.loadState();
-      }
-      if (cleanupJson) await cleanupLegacyJsonFiles();
+      const loaded: any = db.loadState();
       const prs = (loaded.prs as Pr[]).map(normalizeStoredPr);
       let localPathsChanged = false;
       for (const pr of prs) {
@@ -372,7 +385,9 @@ export function apply(ctx: any, config: any): void {
         await touch();
         return { live: true, ok: false, error: pr.error };
       }
-      Object.assign(pr, normalizePr(view, pr.repo, pr.number), { error: '' });
+      // fetchPrData already normalized the remote payload. Re-normalizing here
+      // would drop flat fields such as branch/base and fork metadata.
+      Object.assign(pr, view, { error: '' });
       if (pr.state === 'open') {
         delete pr.worktreesCleanedAt;
         pr.cleanupWarning = '';
@@ -391,8 +406,7 @@ export function apply(ctx: any, config: any): void {
         }
       }
       await touch();
-      if (notifyPipeline)
-        void maybeNotifyPipeline(pr).catch(error => console.warn('[dsh-pr-tracker] pipeline notification failed:', messageOf(error)));
+      if (notifyPipeline) void maybeNotifyPipeline(pr).catch(error => console.warn('[dsh-pr-tracker] pipeline notification failed:', messageOf(error)));
       return { live: true, ok: true };
     });
   type CommentsFetch = { now: string; repoPath: string; cwd: string; ok: boolean; auth?: boolean; error?: string; comments?: any[] };
@@ -498,62 +512,64 @@ export function apply(ctx: any, config: any): void {
   let orphanSweep: Promise<void> | null = null;
   const sweepOrphanWorktrees = (): Promise<void> => {
     if (orphanSweep) return orphanSweep;
-    orphanSweep = resourceQueue.run(async () => {
-      if (disposed) return;
-      const { roots, inUse } = await stateQueue.run(async () => {
-        const roots = new Set<string>(),
-          inUse = new Set<string>();
-        for (const pr of state.prs) {
-          if (pr.workspaceDir) roots.add(path.resolve(pr.workspaceDir));
-          if (pr.repoPath) roots.add(path.dirname(path.resolve(pr.repoPath)));
-          for (const dir of [pr.analysis?.worktreeDir, pr.fix?.worktreeDir]) if (dir) inUse.add(fsPathKey(dir));
-        }
-        if (currentConfig.localRepoRoot) roots.add(path.resolve(currentConfig.localRepoRoot));
-        try {
-          for (const workspace of ctx.workspaceRegistry?.list?.() ?? []) if (workspace?.path) roots.add(path.resolve(String(workspace.path)));
-        } catch {
-          /* workspace registry is optional for the sweep */
-        }
-        return { roots, inUse };
-      });
-      for (const root of roots) {
-        const worktreesRoot = path.join(root, '.worktrees');
-        let entries;
-        try {
-          entries = await fsp.readdir(worktreesRoot, { withFileTypes: true });
-        } catch {
-          continue;
-        }
-        for (const entry of entries) {
-          const match = /^(.+)-pr(\d+)-(analysis|fix)$/.exec(entry.name);
-          if (!entry.isDirectory() || !match) continue;
-          const dir = path.join(worktreesRoot, entry.name),
-            dirKey = fsPathKey(dir);
-          if (inUse.has(dirKey)) continue;
+    orphanSweep = resourceQueue
+      .run(async () => {
+        if (disposed) return;
+        const { roots, inUse } = await stateQueue.run(async () => {
+          const roots = new Set<string>(),
+            inUse = new Set<string>();
+          for (const pr of state.prs) {
+            if (pr.workspaceDir) roots.add(path.resolve(pr.workspaceDir));
+            if (pr.repoPath) roots.add(path.dirname(path.resolve(pr.repoPath)));
+            for (const dir of [pr.analysis?.worktreeDir, pr.fix?.worktreeDir]) if (dir) inUse.add(fsPathKey(dir));
+          }
+          if (currentConfig.localRepoRoot) roots.add(path.resolve(currentConfig.localRepoRoot));
           try {
-            const common = await gitRun(dir, ['rev-parse', '--git-common-dir']);
-            if (!common.ok) continue;
-            const commonDir = path.resolve(dir, common.stdout.trim());
-            if (path.basename(commonDir) !== '.git' || !(await pathExists(commonDir))) continue;
-            const repoPath = path.dirname(commonDir),
-              existing = (await listGitWorktrees(repoPath)).find(item => sameFsPath(item.path, dir));
-            if (!existing) continue;
-            if (match[3] === 'analysis') {
-              if (!existing.detached) continue;
-              await cleanupAnalysisWorktree(repoPath, dir);
-            } else {
-              if (!existing.branch || existing.branch !== `pr-fix-${match[1]}-${match[2]}`) continue;
-              const result = await cleanupFixWorktree(repoPath, { worktreeDir: dir, branch: existing.branch });
-              if (result.warning) console.warn(`[dsh-pr-tracker] orphan fix worktree: ${result.warning}`);
+            for (const workspace of ctx.workspaceRegistry?.list?.() ?? []) if (workspace?.path) roots.add(path.resolve(String(workspace.path)));
+          } catch {
+            /* workspace registry is optional for the sweep */
+          }
+          return { roots, inUse };
+        });
+        for (const root of roots) {
+          const worktreesRoot = path.join(root, '.worktrees');
+          let entries;
+          try {
+            entries = await fsp.readdir(worktreesRoot, { withFileTypes: true });
+          } catch {
+            continue;
+          }
+          for (const entry of entries) {
+            const match = /^(.+)-pr(\d+)-(analysis|fix)$/.exec(entry.name);
+            if (!entry.isDirectory() || !match) continue;
+            const dir = path.join(worktreesRoot, entry.name),
+              dirKey = fsPathKey(dir);
+            if (inUse.has(dirKey)) continue;
+            try {
+              const common = await gitRun(dir, ['rev-parse', '--git-common-dir']);
+              if (!common.ok) continue;
+              const commonDir = path.resolve(dir, common.stdout.trim());
+              if (path.basename(commonDir) !== '.git' || !(await pathExists(commonDir))) continue;
+              const repoPath = path.dirname(commonDir),
+                existing = (await listGitWorktrees(repoPath)).find(item => sameFsPath(item.path, dir));
+              if (!existing) continue;
+              if (match[3] === 'analysis') {
+                if (!existing.detached) continue;
+                await cleanupAnalysisWorktree(repoPath, dir);
+              } else {
+                if (!existing.branch || existing.branch !== `pr-fix-${match[1]}-${match[2]}`) continue;
+                const result = await cleanupFixWorktree(repoPath, { worktreeDir: dir, branch: existing.branch });
+                if (result.warning) console.warn(`[dsh-pr-tracker] orphan fix worktree: ${result.warning}`);
+              }
+            } catch (error) {
+              console.warn(`[dsh-pr-tracker] orphan worktree cleanup skipped (${dir}):`, messageOf(error));
             }
-          } catch (error) {
-            console.warn(`[dsh-pr-tracker] orphan worktree cleanup skipped (${dir}):`, messageOf(error));
           }
         }
-      }
-    }).finally(() => {
-      orphanSweep = null;
-    });
+      })
+      .finally(() => {
+        orphanSweep = null;
+      });
     return orphanSweep;
   };
   const maybeStartAnalysis = (pr: Pr, options: any = {}): void => {
@@ -823,7 +839,11 @@ export function apply(ctx: any, config: any): void {
         const latest = await readPrSnapshot(key);
         if (!latest) return;
         const retryMergedBranch = latest.state === 'merged' && Boolean(latest.fix?.branch) && currentConfig.deleteFixBranchOnMerge !== false;
-        if ((latest.state === 'merged' || latest.state === 'closed') && (latest.analysis?.worktreeDir || latest.fix?.worktreeDir || latest.fix?.branch) && (force || !latest.worktreesCleanedAt || retryMergedBranch))
+        if (
+          (latest.state === 'merged' || latest.state === 'closed') &&
+          (latest.analysis?.worktreeDir || latest.fix?.worktreeDir || latest.fix?.branch) &&
+          (force || !latest.worktreesCleanedAt || retryMergedBranch)
+        )
           await cleanupClosedPrLocked(key);
       });
     }
@@ -1264,9 +1284,7 @@ export function apply(ctx: any, config: any): void {
         for (const { create, cwd: targetCwd, repoPath, title } of updates) {
           const pr = findLivePr(create.key);
           if (!pr) {
-            state.prs.push(
-              createPrRecord(create, { title, state: 'open', author: '', cwd: targetCwd, repoPath, createdAt: now, recordedAt: now }, now)
-            );
+            state.prs.push(createPrRecord(create, { title, state: 'open', author: '', cwd: targetCwd, repoPath, createdAt: now, recordedAt: now }, now));
             didChange = true;
             continue;
           }
@@ -1365,9 +1383,7 @@ export function apply(ctx: any, config: any): void {
       // notifications, or refresh. Let it finish while SQLite is still open.
       await settle(jobs.map(job => job.promise));
       for (;;) {
-        const pending = [pollRun, refreshCycle, ...inFlight, ...notifications.pending(), ...diagnosticWrites].filter(
-          (task): task is Promise<unknown> => Boolean(task)
-        );
+        const pending = [pollRun, refreshCycle, ...inFlight, ...notifications.pending(), ...diagnosticWrites].filter((task): task is Promise<unknown> => Boolean(task));
         if (pending.length === 0) break;
         await settle(pending);
       }

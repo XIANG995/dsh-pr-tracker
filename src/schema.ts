@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { configInputSchema, prRecordSchema } from './shared/contracts.js';
 
-/** SQLite stores one validated JSON document; its envelope stays deliberately forward compatible. */
+/** Runtime/public aggregate shape. SQLite persists these entities as normalized rows (v3). */
 export const prSchema = prRecordSchema;
 export const stateSchema = z.looseObject({
   prs: z.array(prSchema).default([]),

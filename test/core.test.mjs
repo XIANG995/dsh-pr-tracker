@@ -367,6 +367,30 @@ test('normalizePr handles common field variants and hints', () => {
   assert.equal(normalizePr({ state: 'closed' }, 'o/r', 1).state, 'closed');
 });
 
+test('normalizePr is idempotent for the normalized view committed after fetch', () => {
+  const first = normalizePr(
+    {
+      title: 'Keep branch metadata',
+      state: 'opened',
+      head: { ref: 'feat-x', sha: 'abc123', repo: { full_name: 'fork/r', html_url: 'https://gitcode.com/fork/r.git' } },
+      base: { ref: 'main' },
+      author: { login: 'ai-bot' },
+      mergeable: true,
+      pipeline: { status: 'success' }
+    },
+    'o/r',
+    10
+  );
+  assert.equal(first.branch, 'feat-x');
+  assert.equal(first.base, 'main');
+  assert.equal(first.headRepo, 'fork/r');
+  assert.equal(first.headOwner, 'fork');
+  const second = normalizePr(first, 'o/r', 10);
+  assert.deepEqual(second, first);
+  assert.equal(second.branch, 'feat-x');
+  assert.equal(second.base, 'main');
+});
+
 test('normalizeRun classifies statuses and summarizePipeline aggregates worst first', () => {
   assert.equal(normalizeRun({ id: 1, status: 'COMPLETED', conclusion: 'SUCCESS' }, 'o/r').status, 'success');
   assert.equal(normalizeRun({ id: 2, status: 'failed' }, 'o/r').status, 'failed');
@@ -950,10 +974,7 @@ test('notification fingerprints change with failed runs, needs-fix decisions and
     reviewNotificationFingerprint({ ...pr, comments: [pr.comments[1]] })
   );
   const mergeableFp = mergeableNotificationFingerprint({ ...pr, headSha: 'abc123' });
-  assert.equal(
-    mergeableNotificationFingerprint({ ...pr, headSha: 'abc123', platformMergeable: false, pipeline: { status: 'failed' } }),
-    mergeableFp
-  );
+  assert.equal(mergeableNotificationFingerprint({ ...pr, headSha: 'abc123', platformMergeable: false, pipeline: { status: 'failed' } }), mergeableFp);
   assert.notEqual(mergeableNotificationFingerprint({ ...pr, headSha: 'def456' }), mergeableFp);
 });
 
@@ -1140,12 +1161,7 @@ test('AI review placeholder blocks mergeable and is detected only from the exact
   assert.equal(isAiReviewPending([at('AI 代码检视正在进行中，请稍候…', { isAi: 'true' })]), false);
   assert.equal(isAiReviewPendingComment({ isAi: true, body: '其他评论' }), false);
   assert.equal(isAiReviewPending('not-an-array'), false);
-  const fromRaw = normalizeComment(
-    { id: 212547511, body: '🤖 AI 代码检视正在进行中，请稍候…', user: { login: 'atomgit-bot' }, comment_type: 'pr_comment', resolved: false },
-    'example/repo',
-    264,
-    0
-  );
+  const fromRaw = normalizeComment({ id: 212547511, body: '🤖 AI 代码检视正在进行中，请稍候…', user: { login: 'atomgit-bot' }, comment_type: 'pr_comment', resolved: false }, 'example/repo', 264, 0);
   assert.equal(fromRaw.isAi, true);
   assert.equal(fromRaw.isReview, false);
   assert.equal(isAiReviewPending([fromRaw]), true);
