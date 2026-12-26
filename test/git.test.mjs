@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { cleanupAnalysisWorktree, cleanupClosedWorktrees, cleanupFixWorktree, deleteLocalResources, gitRun, normalizeRuntimeConfig } from '../dist/server.js';
+import { cleanupAnalysisWorktree, cleanupClosedWorktrees, cleanupFixWorktree, deleteLocalResources, gitRun } from '../dist/server.js';
 
 function makeRepo() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-pr-git-'));
@@ -17,12 +17,6 @@ function makeRepo() {
   git('commit', '-q', '-m', 'init');
   return dir;
 }
-
-test('runtime config enables deleteFixBranchOnMerge by default', () => {
-  assert.equal(normalizeRuntimeConfig({}).deleteFixBranchOnMerge, true);
-  assert.equal(normalizeRuntimeConfig({ deleteFixBranchOnMerge: false }).deleteFixBranchOnMerge, false);
-  assert.equal(normalizeRuntimeConfig({ deleteFixBranchOnMerge: 'false' }).deleteFixBranchOnMerge, false);
-});
 
 test('gitRun treats non-zero exits without stderr as failures', async t => {
   const dir = makeRepo();

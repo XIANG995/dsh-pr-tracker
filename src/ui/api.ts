@@ -45,7 +45,7 @@ export const EMPTY_SNAPSHOT: Snapshot = { prs: [], authError: '', updatedAt: '',
 export async function apiRequest(route: string, options: { method?: string; body?: string } = {}): Promise<ApiData> {
   const headers: Record<string, string> = options.body !== undefined ? { 'content-type': 'application/json' } : {};
   const response = await fetch(`${API_BASE}${route}`, { credentials: 'same-origin', ...options, ...(options.body !== undefined ? { headers } : {}) });
-  let data: unknown = null;
+  let data: unknown;
   try {
     data = await response.json();
   } catch {

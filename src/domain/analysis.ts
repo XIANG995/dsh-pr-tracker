@@ -67,7 +67,7 @@ export function parseAnalysisJson(text: unknown): Obj | null {
   if (!raw) return null;
   const candidates = [...[...raw.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)].map(match => match[1].trim()).reverse(), raw];
   for (const candidate of candidates) {
-    let parsed: unknown = null;
+    let parsed: unknown;
     try {
       parsed = JSON.parse(candidate);
     } catch {

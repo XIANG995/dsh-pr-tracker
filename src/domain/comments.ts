@@ -83,7 +83,7 @@ function parsePathFromReply(value: unknown): string {
 }
 function parseLineFromBody(body: unknown): number | null {
   const text = String(body ?? '');
-  return Number(text.match(/第\s*(\d+)\s*[\-~到,\s]/)?.[1] ?? text.match(/第\s*(\d+)\s*行/)?.[1]) || null;
+  return Number(text.match(/第\s*(\d+)\s*[-~到,\s]/)?.[1] ?? text.match(/第\s*(\d+)\s*行/)?.[1]) || null;
 }
 function isDiscussionOnly(body: unknown, severity: unknown, suggestion: unknown): boolean {
   const text = String(body ?? '');
@@ -151,7 +151,7 @@ export function isReviewComment(comment: unknown): boolean {
   if (String(comment.type ?? '') === 'diff_comment') return true;
   return /(🔴|🟡|🟢|🔵|🟠|High Priority|Medium Priority|Low Priority|\bP[0-3]\b|问题|建议|修复|改为|缺陷|风险|bug|issue|fix|should|must)/i.test(body);
 }
-const AI_REVIEW_PENDING_RE = /^[\s🤖]*AI\s*代码检视\s*正在进行中\s*[，,]\s*请稍候(?:\s*[.…。])*\s*$/i;
+const AI_REVIEW_PENDING_RE = /^(?:\s|🤖)*AI\s*代码检视\s*正在进行中\s*[，,]\s*请稍候(?:\s*[.…。])*\s*$/i;
 export function isAiReviewPendingComment(comment: unknown): boolean {
   return isObject(comment) && comment.isAi === true && AI_REVIEW_PENDING_RE.test(normalizedBody(comment.body));
 }

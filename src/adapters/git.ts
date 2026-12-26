@@ -6,7 +6,7 @@ import { normalizeFix } from '../config.js';
 import type { Pr } from '../types.js';
 import { clipError, messageOf } from '../shared/util.js';
 import { cleanError, runProcess } from './process.js';
-import { fsPathKey, isPathWithin, pathExists, repoUrlMatches, sameFsPath } from './paths.js';
+import { pathExists, repoUrlMatches, sameFsPath } from './paths.js';
 
 // All git commands go through simple-git; gitRun keeps its non-throwing result shape for the callers below.
 export async function gitRun(dir: string, args: string[], timeoutMs = 15000): Promise<{ ok: boolean; stdout: string; error: string }> {

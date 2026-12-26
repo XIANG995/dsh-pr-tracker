@@ -51,12 +51,12 @@ export function PrDetailView({
   const detailLoading = detailQuery.isPending;
   useEffect(() => {
     if (detailQuery.error && !detailQuery.data) setError(errorMessage(detailQuery.error));
-  }, [detailQuery.error, detailQuery.data]);
+  }, [detailQuery.error, detailQuery.data, setError]);
   useEffect(() => {
     if (!d || clearedNewCount.current) return;
     clearedNewCount.current = true;
     queryClient.setQueryData<Snapshot>(STATE_KEY, old => (old ? { ...old, prs: old.prs.map(pr => (pr.key === selectedKey ? { ...pr, newCount: 0 } : pr)) } : old));
-  }, [d]);
+  }, [d, queryClient, selectedKey]);
   const setDetail = (pr: Pr) => queryClient.setQueryData<Pr>(detailKeyValue, pr);
   const { refreshMutation, pullMutation, decisionMutation, analyzeMutation, fixMutation } = useDetailMutations(selectedKey);
   const refresh = () =>

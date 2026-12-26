@@ -93,7 +93,6 @@ export function AnalysisSection({
                 // for comments the agent actually returned. They are the display source;
                 // analysis.items remains the snapshot of the latest completed run.
                 const item = suggestion ?? analysisItems.get(String(comment.id));
-                const verdict = item ? item.verdict : 'pending';
                 const resolved = suggestion ? Boolean(suggestion.resolved) : Boolean(comment.resolved);
                 const excerpt = commentExcerpt(comment.body);
                 return (
@@ -111,7 +110,11 @@ export function AnalysisSection({
                       <CommentLocation comment={comment} t={t} fallback="—" />
                     </td>
                     <td>
-                      <Badge tone={verdictTone(verdict)}>{verdictLabel(t, verdict)}</Badge>
+                      {item ? (
+                        <Badge tone={verdictTone(item.verdict)}>{verdictLabel(t, item.verdict)}</Badge>
+                      ) : (
+                        <span className="meta">--</span>
+                      )}
                       {comment.manualDecision ? <span className="meta manualNote">manual</span> : null}
                     </td>
                     <td>
@@ -125,7 +128,7 @@ export function AnalysisSection({
                           {item.suggestion ? <Markdown text={item.suggestion} className="md-inline md-suggestion" /> : null}
                         </>
                       ) : (
-                        <span className="meta">{analysis.status === 'running' ? t('analyzing') : t('analysisPending')}</span>
+                        <span className="meta">--</span>
                       )}
                     </td>
                     <td>

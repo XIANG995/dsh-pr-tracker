@@ -132,7 +132,7 @@ export function ConfigModal({
   });
   useEffect(() => {
     if (configQuery.data) reset(toForm(configQuery.data.config));
-  }, [configQuery.dataUpdatedAt, reset]);
+  }, [configQuery.data, configQuery.dataUpdatedAt, reset]);
   const saveMutation = useMutation({
     mutationFn: (values: ConfigFormValues) =>
       apiRequest('/config', {

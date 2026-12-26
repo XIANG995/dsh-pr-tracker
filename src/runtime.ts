@@ -24,8 +24,6 @@ import {
   mergeDiscoveryRepos,
   normalizeAnalysis,
   normalizeComment,
-  normalizePathTemplates,
-  normalizePollWindowTime,
   normalizePr,
   normalizeRun,
   parseGitCodeLogin,
@@ -36,15 +34,14 @@ import {
   summarizePipelineForHead,
   syncAnalysisDecisions,
   syncSuggestionResolution,
-  validatePathTemplate,
-  worktreeDirName
+  validatePathTemplate
 } from './core.js';
 import { openStore, type TrackerStore } from './store.js';
 import { API_PATH, DB_FILE, CONFIG_FILE, DATA_DIR } from './locations.js';
 import { asRecord, messageOf, sleep, toBoolean } from './shared/util.js';
 import { SerialQueue } from './shared/serial-queue.js';
 import { KeyedLock } from './shared/keyed-lock.js';
-import { AUTH_MESSAGE, cleanError, collectText, runGitcode, runProcess } from './adapters/process.js';
+import { AUTH_MESSAGE, cleanError, collectText, runGitcode } from './adapters/process.js';
 import { fsPathKey, isPathWithin, pathExists, repoUrlMatches, sameFsPath } from './adapters/paths.js';
 import {
   normalizeRuntimeConfig,
@@ -280,8 +277,7 @@ export function apply(ctx: any, config: any): void {
   // through stateQueue; this helper never touches live tracker state or storage.
   const ensurePrLocalPath = async (pr: Pr): Promise<string> => {
     if (!pr) return '';
-    const beforeRepo = pr.repoPath || '',
-      beforeCwd = pr.cwd || '';
+    const beforeRepo = pr.repoPath || '';
     let repoPath = beforeRepo && (await isDirectory(beforeRepo)) ? beforeRepo : '';
     if (!repoPath) repoPath = await resolveRepoPath(pr, pr.cwd || '');
     if (repoPath) pr.repoPath = repoPath;
@@ -985,7 +981,7 @@ export function apply(ctx: any, config: any): void {
         try {
           await ctx.llm.resolveCallConfig({ provider: model.provider, model: model.model });
         } catch (error) {
-          throw new Error(`分析模型不可用：${messageOf(error)}`);
+          throw new Error(`分析模型不可用：${messageOf(error)}`, { cause: error });
         }
       }
       next.analysisModel = model;

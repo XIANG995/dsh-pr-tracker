@@ -495,12 +495,13 @@ dsh-pr-tracker/
 ```powershell
 cd <dsh-pr-tracker 插件目录>
 npm ci
+npm run lint
 npm run check
 npm run build
 npm test
 ```
 
-`npm run check` 执行服务端与客户端 TypeScript 类型检查；`npm run build` 生成 `dist/`；`npm test` 会先检查并构建，再运行全部测试；`npm run verify` 是等同的验收入口。测试覆盖 PR 输出解析（含 `--json`）、PR/流水线/评论归一化、AI 意见过滤与判定、修复指令生成、飞书卡片与通知指纹、目录模板和本地路径、规范化存储（仅更新变更行、事务回滚、重开与替换、缺少表时自动建表、无关表保持不变），以及真实运行时边界（SQLite、HTTP、监听并发、关闭排空）和通知服务的可控时钟/异步并发回归。
+`npm run lint` 使用 ESLint 检查 JS/TS/TSX 的通用错误（启用 `no-undef` 和 `no-unused-vars`）和 React Hooks 规则，`npm run lint:fix` 自动修复可修复项；ESLint 的 TypeScript 解析器通过 `typescript` 的 TypeScript 6 API 兼容依赖运行，实际类型检查和构建仍使用 TypeScript 7。`npm run check` 执行服务端与客户端 TypeScript 类型检查；`npm run build` 生成 `dist/`；`npm test` 会先执行 lint、类型检查和构建，再运行全部测试；`npm run verify` 是等同的验收入口。测试覆盖 PR 输出解析（含 `--json`）、PR/流水线/评论归一化、AI 意见过滤与判定、修复指令生成、飞书卡片与通知指纹、目录模板和本地路径、规范化存储（仅更新变更行、事务回滚、重开与替换、缺少表时自动建表），以及真实运行时边界（SQLite、HTTP、监听并发、关闭排空）和通知服务的可控时钟/异步并发回归。
 
 ### 11.1 并发与一致性边界
 

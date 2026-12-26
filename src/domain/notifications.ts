@@ -61,7 +61,7 @@ function cardUrl(value: unknown): string {
 function cardLink(label: unknown, url: unknown): string {
   const text = cardText(label, 120) || '链接',
     safeUrl = cardUrl(url);
-  return safeUrl ? `[${text.replace(/[\[\]]/g, '')}](${safeUrl})` : text;
+  return safeUrl ? `[${text.replaceAll('[', '').replaceAll(']', '')}](${safeUrl})` : text;
 }
 function cardFooter(pr: unknown, elements: Obj[]): Obj[] {
   const url = cardUrl(prop(pr, 'url'));

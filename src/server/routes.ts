@@ -14,7 +14,6 @@ import type { Pr } from '../types.js';
 import type { NotificationService } from '../application/notification-service.js';
 
 type SyncResult = { live: boolean; ok: boolean; error?: string };
-type RouteOutcome = { status: number; payload: any };
 type View = { found: boolean; pr: any; state: any };
 
 export interface RequestHandlerDependencies {
@@ -83,7 +82,6 @@ export function createRequestHandler(deps: RequestHandlerDependencies): (req: an
     prLocks,
     resourceQueue,
     analysisJobs,
-    notifications,
     ensureLoaded,
     snapshotState,
     publicConfig,

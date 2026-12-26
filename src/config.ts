@@ -11,11 +11,6 @@ export type InstallMode = (typeof INSTALL_MODES)[number];
 const stringField = z.preprocess(value => (typeof value === 'string' ? value : ''), z.string());
 const trimmedStringField = z.preprocess(value => (typeof value === 'string' ? value.trim() : ''), z.string());
 const boolField = z.preprocess(toBoolean, z.boolean());
-const numberField = z.preprocess(value => Number(value), z.number());
-const templateListField = z.preprocess(value => {
-  const list = Array.isArray(value) ? value : typeof value === 'string' ? value.split(/\r?\n/) : [];
-  return list.map(item => String(item ?? '').trim()).filter(Boolean);
-}, z.array(z.string()));
 const modelField = z.preprocess(normalizeAnalysisModel, z.object({ provider: z.string(), model: z.string() }).nullable());
 const installField = z.preprocess(normalizeInstallDependencies, z.enum(INSTALL_MODES));
 const runtimeConfigSchema = z.object({
