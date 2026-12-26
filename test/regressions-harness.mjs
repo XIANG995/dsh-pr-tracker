@@ -394,7 +394,14 @@ async function runSuggestionsScenario() {
       })
     ]);
     pr = await readDetail();
-    assert.deepEqual(pr.analysis.items, []);
+    assert.deepEqual(
+      pr.analysis.items.map(item => [item.commentId, item.verdict]),
+      [
+        ['c1', 'needs-fix'],
+        ['c2', 'uncertain']
+      ]
+    );
+    assert.equal(pr.analysis.summary, 'first reviewed comment');
     assert.equal(pr.analysis.suggestions.length, 1);
     c1Suggestion = readSuggestion(pr, 'c1');
     assert.equal(c1Suggestion.resolved, true);
@@ -452,7 +459,7 @@ async function runSuggestionsScenario() {
     assert.equal(pr.analysis.suggestions.length, 2);
     assert.equal(readSuggestion(pr, 'c1').reason, reason1);
 
-    // A later failed analysis clears the transient snapshot but keeps every
+    // A later failed analysis keeps the last successful result and every
     // previously stored suggestion untouched.
     started = await request(api, 'POST', '/analyze', { key });
     assert.equal(started.status, 200, JSON.stringify(started.body));
@@ -460,18 +467,94 @@ async function runSuggestionsScenario() {
     pr = await readDetail();
     assert.equal(pr.analysis.status, 'error');
     assert.ok(pr.analysis.error);
-    assert.deepEqual(pr.analysis.items, []);
+    assert.deepEqual(
+      pr.analysis.items.map(item => [item.commentId, item.verdict]),
+      [['c2', 'no-fix']]
+    );
+    assert.equal(pr.analysis.summary, 'second reviewed comment');
     assert.equal(pr.analysis.suggestions.length, 2);
     assert.deepEqual(readSuggestion(pr, 'c1'), firstAfter);
     assert.deepEqual(readSuggestion(pr, 'c2'), c2Suggestion);
 
-    // The durable rows, not just the runtime response, contain the history.
+    // With no unresolved review comments the requested run is recorded as
+    // skipped and the last successful result stays visible.
+    await fs.writeFile(commentsFile, JSON.stringify([{ ...c2, resolved: true }]), 'utf8');
+    pulled = await request(api, 'POST', '/pull', { key });
+    assert.equal(pulled.status, 200, JSON.stringify(pulled.body));
+    started = await request(api, 'POST', '/analyze', { key });
+    assert.equal(started.status, 200, JSON.stringify(started.body));
+    pr = await readDetail();
+    assert.equal(pr.analysis.status, 'done');
+    assert.equal(pr.analysis.summary, 'second reviewed comment');
+    assert.deepEqual(
+      pr.analysis.items.map(item => [item.commentId, item.verdict]),
+      [['c2', 'no-fix']]
+    );
+
+    // The durable rows contain both the visible latest result and hidden runs.
     const { openStore } = await import('../dist/store.js');
     const { DB_FILE } = await import('../dist/locations.js');
     const stored = openStore(DB_FILE);
     try {
       const savedPr = stored.loadState().prs.find(item => item.key === key);
       assert.deepEqual(savedPr.analysis.suggestions, pr.analysis.suggestions);
+      assert.deepEqual(savedPr.analysis.items, pr.analysis.items);
+      assert.equal(savedPr.analysis.summary, 'second reviewed comment');
+      const runs = stored.db
+        .prepare(
+          'SELECT run_id, trigger, status, started_at, finished_at, summary, error, comments_json FROM tracker_analysis_runs WHERE pr_key = ? ORDER BY started_at, rowid'
+        )
+        .all(key);
+      assert.equal(runs.length, 4);
+      assert.deepEqual(
+        runs.map(run => [run.trigger, run.status]),
+        [
+          ['manual', 'done'],
+          ['manual', 'done'],
+          ['manual', 'failed'],
+          ['manual', 'skipped']
+        ]
+      );
+      assert.ok(runs.every(run => run.started_at && run.finished_at));
+      assert.deepEqual(
+        runs.map(run => run.summary),
+        ['first reviewed comment', 'second reviewed comment', '', '']
+      );
+      assert.deepEqual(
+        runs.map(run => JSON.parse(run.comments_json).length),
+        [2, 2, 1, 1]
+      );
+      assert.ok(runs[2].error);
+      const firstItems = stored.db
+        .prepare('SELECT comment_id, verdict, reason, suggestion FROM tracker_analysis_run_items WHERE run_id = ? ORDER BY ordinal')
+        .all(runs[0].run_id);
+      assert.deepEqual(
+        firstItems.map(item => [item.comment_id, item.verdict]),
+        [
+          ['c1', 'needs-fix'],
+          ['c2', 'uncertain']
+        ]
+      );
+      assert.equal(firstItems[0].reason, reason1);
+      assert.equal(firstItems[0].suggestion, suggestion1);
+      const secondItems = stored.db
+        .prepare('SELECT comment_id, verdict FROM tracker_analysis_run_items WHERE run_id = ? ORDER BY ordinal')
+        .all(runs[1].run_id);
+      assert.deepEqual(
+        secondItems.map(item => [item.comment_id, item.verdict]),
+        [['c2', 'no-fix']]
+      );
+      assert.equal(
+        stored.db.prepare('SELECT COUNT(*) AS total FROM tracker_analysis_run_items WHERE run_id = ?').get(runs[2].run_id).total,
+        0
+      );
+      assert.equal(
+        stored.db.prepare('SELECT COUNT(*) AS total FROM tracker_analysis_run_items WHERE run_id = ?').get(runs[3].run_id).total,
+        0
+      );
+      const exposed = await readDetail();
+      assert.equal(Object.hasOwn(exposed, 'analysisRuns'), false);
+      assert.equal(Object.hasOwn(exposed, 'analysisHistory'), false);
     } finally {
       stored.close();
     }

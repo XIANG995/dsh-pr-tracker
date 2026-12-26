@@ -304,6 +304,33 @@ export const NORMALIZED_SCHEMA_SQL = `
     PRIMARY KEY (pr_key, ordinal)
   );
 
+  CREATE TABLE IF NOT EXISTS tracker_analysis_runs (
+    run_id TEXT PRIMARY KEY,
+    pr_key TEXT NOT NULL REFERENCES tracker_prs(key) ON DELETE CASCADE,
+    trigger TEXT NOT NULL,
+    status TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT NOT NULL DEFAULT '',
+    fingerprint TEXT NOT NULL DEFAULT '',
+    head_sha TEXT NOT NULL DEFAULT '',
+    source_commit TEXT NOT NULL DEFAULT '',
+    session_id TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    comments_json TEXT NOT NULL DEFAULT '[]'
+  );
+
+  CREATE TABLE IF NOT EXISTS tracker_analysis_run_items (
+    run_id TEXT NOT NULL REFERENCES tracker_analysis_runs(run_id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL,
+    comment_id TEXT NOT NULL,
+    verdict TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    suggestion TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (run_id, ordinal)
+  );
+
   CREATE TABLE IF NOT EXISTS tracker_agent_suggestions (
     pr_key TEXT NOT NULL REFERENCES tracker_prs(key) ON DELETE CASCADE,
     commentId TEXT NOT NULL,
@@ -327,6 +354,7 @@ export const NORMALIZED_SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS idx_tracker_prs_branch ON tracker_prs(repo, branch);
   CREATE INDEX IF NOT EXISTS idx_tracker_prs_state ON tracker_prs(state);
   CREATE INDEX IF NOT EXISTS idx_tracker_runs_identity ON tracker_pipeline_runs(pr_key, id);
+  CREATE INDEX IF NOT EXISTS idx_tracker_analysis_runs_pr ON tracker_analysis_runs(pr_key, started_at);
   CREATE INDEX IF NOT EXISTS idx_tracker_comments_decision ON tracker_comments(pr_key, decision);
   CREATE INDEX IF NOT EXISTS idx_tracker_comments_id ON tracker_comments(pr_key, id);
   CREATE INDEX IF NOT EXISTS idx_tracker_agent_suggestions_resolved ON tracker_agent_suggestions(pr_key, resolved);

@@ -99,7 +99,8 @@ sequenceDiagram
   - 流水线状态与每条流水线记录（按 `head_sha` 分组）
   - AI 检视意见
 - **过滤无效检视意见**：不把总结类、评审说明、`✅ 未发现问题` 等当成真正的检视意见。
-- **AI 修复判定表**：Agent 根据本地当前代码判断每条 AI 检视意见是否还需要修复，汇总成表格展示完整的依据与建议；判定与依据持久化保存，重新分析、拉取评论、失败或应用重启不会清空。只有 Agent 实际返回的意见才更新判定，已解决的评论仍保留原有判定并单独显示“是否已解决”。开启自动分析后，每个 PR 在首次出现未解决 AI 检视意见时最多自动分析一次；之后评论变化、新提交、失败或应用重启都不会再次自动触发，只有手动点击“重新分析当前代码”才会重新分析。
+- **AI 修复判定表**：Agent 根据本地当前代码判断每条 AI 检视意见是否还需要修复，汇总成表格展示完整的依据与建议；最近一次成功分析的判定与依据持久化保存，重新分析开始、拉取评论、失败、取消或应用重启都不会清空，只有新分析成功完成后才替换。已解决的评论仍保留建议记录并单独显示“是否已解决”。开启自动分析后，每个 PR 在首次出现未解决 AI 检视意见时最多自动分析一次；之后评论变化、新提交、失败或应用重启都不会再次自动触发，只有手动点击“重新分析当前代码”才会重新分析。
+- **分析历史留档**：每次分析尝试（包括成功、失败、跳过和取消）的时间、触发方式、状态、提交、模型、输入评论快照及成功结果会写入 SQLite 历史表；历史只保存在数据库，不提供展示入口或历史列表 API。
 - **本地修复会话**：分析会话和修复会话都创建在已注册的 workspace 会话列表中；检视代码准备在 `workspace/.worktrees/` 下的独立 worktree 中。勾选“需修改”的检视意见后，优先复用最新分析会话（或已有修复会话）继续修改；**只改 fix worktree 中的文件，不提交、不推送、不回复评论**。
 - **依赖按需安装**：analysis worktree 不安装依赖；fix worktree 默认 `on-demand`，仅当 Agent 确实需要构建/测试时，按 lockfile 在 fix worktree 内安装，不复制或链接本地仓库的 `node_modules`。
 - **飞书通知**：流水线失败、存在“需修改”意见、PR 满足可合入条件时分别发送飞书卡片给当前飞书用户。可合入要求 GitCode `mergeable` 为 `true`（无冲突）、流水线成功、检视意见全部解决、没有 AI 检视占位评论，并且条件稳定至少 30 秒，按 head 提交去重。
@@ -212,7 +213,8 @@ target = <dsh-pr-tracker 插件目录>
 4. **Agent 修复建议**：
    - 总体结论
    - **AI 检视意见修复判定表**：检视意见、文件位置、修复判定、依据与建议、是否已解决
-   - 依据与建议在判定后持续展示且不截断；平台解决状态变化或重新分析时，列出的 Agent 判定不会被平台状态替换
+   - 依据与建议在判定后持续展示且不截断；平台解决状态变化、手动标记、重新分析开始、失败或取消都不会清空最近一次成功结果，新分析成功后才替换
+   - 历史分析只保存在 SQLite，页面不展示历史列表或历史结果
    - 可点击 **“重新分析当前代码”**
 5. **AI 检视意见**：
    - 默认只显示真正的检视意见，可勾选“显示全部评论（含非 AI）”
@@ -482,9 +484,9 @@ dsh-pr-tracker/
 
 运行时会在对应 DSH workspace 下使用 `.worktrees/<repo>-pr<N>-analysis` 与 `.worktrees/<repo>-pr<N>-fix`。
 
-> 主存储为 `pr-tracker.db`。PR、修复工作区、流水线、运行记录、评论、分析、分析项、Agent 建议和通知状态分别保存在 `tracker_prs`、`tracker_fixes`、`tracker_pipelines`、`tracker_pipeline_runs`、`tracker_comments`、`tracker_analysis`、`tracker_analysis_items`、`tracker_agent_suggestions`、`tracker_notifications` 表，字段是可直接查询的列。`tracker_analysis_items` 保留最近一次完成的 Agent 分析快照，`tracker_agent_suggestions` 则按 PR 与评论持久化最近一次实际返回的判定、完整依据、建议、是否已解决及更新时间。`extra_json` 只保存单个实体上尚未建模的扩展字段，`null_fields_json` 只记录该行哪些列显式存的是 `null`（SQL NULL 本身无法区分“null”与“字段未提供”）；二者都不保存整份状态。评论的 `diffPosition` 因本身是结构化对象也以 JSON 列保存。
+> 主存储为 `pr-tracker.db`。PR、修复工作区、流水线、运行记录、评论、分析、分析项、Agent 建议和通知状态分别保存在 `tracker_prs`、`tracker_fixes`、`tracker_pipelines`、`tracker_pipeline_runs`、`tracker_comments`、`tracker_analysis`、`tracker_analysis_items`、`tracker_agent_suggestions`、`tracker_notifications` 表，字段是可直接查询的列。`tracker_analysis_items` 保留最近一次成功展示的 Agent 分析快照，`tracker_agent_suggestions` 则按 PR 与评论持久化最近一次实际返回的判定、完整依据、建议、是否已解决及更新时间。分析历史另存于 `tracker_analysis_runs`（每次尝试的触发方式、状态、时间、提交、会话、模型、结论、错误及输入评论快照）和 `tracker_analysis_run_items`（成功尝试的判定、完整依据与建议），仅用于数据库留档，不在界面或 API 列表展示。`extra_json` 只保存单个实体上尚未建模的扩展字段，`null_fields_json` 只记录该行哪些列显式存的是 `null`（SQL NULL 本身无法区分“null”与“字段未提供”）；二者都不保存整份状态。评论的 `diffPosition` 因本身是结构化对象也以 JSON 列保存。
 >
-> 每次保存先校验完整状态，再在一个事务里按表核对：只插入或更新实际变化的行、只删除消失的行，未变化的数据不会被重写；父表删除会通过外键级联清理子表。
+> 每次保存先校验完整状态，再在一个事务里按表核对：只插入或更新实际变化的行、只删除消失的行，未变化的数据不会被重写；分析历史的开始、变更和完成与对应的状态更新使用同一个事务，父表删除会通过外键级联清理子表。打开数据库时会把上次进程遗留的 `running` 分析记录标记为 `cancelled`，并保留最近一次成功结果。
 >
 > 主存储使用规范化表结构，数据保存在 `pr-tracker.db`。打开数据库时直接按当前结构创建缺失的表，只读取当前表集合；其他表和数据保持不变。配置保存在 `config.json` / `cordis.patch.yml` 中，不写入数据库。
 
@@ -501,7 +503,7 @@ npm run build
 npm test
 ```
 
-`npm run lint` 使用 ESLint 检查 JS/TS/TSX 的通用错误（启用 `no-undef` 和 `no-unused-vars`）和 React Hooks 规则，`npm run lint:fix` 自动修复可修复项；ESLint 的 TypeScript 解析器通过 `typescript` 的 TypeScript 6 API 兼容依赖运行，实际类型检查和构建仍使用 TypeScript 7。`npm run check` 执行服务端与客户端 TypeScript 类型检查；`npm run build` 生成 `dist/`；`npm test` 会先执行 lint、类型检查和构建，再运行全部测试；`npm run verify` 是等同的验收入口。测试覆盖 PR 输出解析（含 `--json`）、PR/流水线/评论归一化、AI 意见过滤与判定、修复指令生成、飞书卡片与通知指纹、目录模板和本地路径、规范化存储（仅更新变更行、事务回滚、重开与替换、缺少表时自动建表），以及真实运行时边界（SQLite、HTTP、监听并发、关闭排空）和通知服务的可控时钟/异步并发回归。
+`npm run lint` 使用 ESLint 检查 JS/TS/TSX 的通用错误（启用 `no-undef` 和 `no-unused-vars`）和 React Hooks 规则，`npm run lint:fix` 自动修复可修复项；ESLint 的 TypeScript 解析器通过 `typescript` 的 TypeScript 6 API 兼容依赖运行，实际类型检查和构建仍使用 TypeScript 7。`npm run check` 执行服务端与客户端 TypeScript 类型检查；`npm run build` 生成 `dist/`；`npm test` 会先执行 lint、类型检查和构建，再运行全部测试；`npm run verify` 是等同的验收入口。测试覆盖 PR 输出解析（含 `--json`）、PR/流水线/评论归一化、AI 意见过滤与判定、修复指令生成、飞书卡片与通知指纹、目录模板和本地路径、规范化存储（仅更新变更行、事务回滚、重开与替换、缺少表时自动建表）、分析历史的数据库留档/重启取消/事务回滚，以及真实运行时边界（重新分析中与失败时保留最近成功结果、成功后才替换、历史不进入 API、SQLite、HTTP、监听并发、关闭排空）和通知服务的可控时钟/异步并发回归。
 
 ### 11.1 并发与一致性边界
 

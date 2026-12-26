@@ -12,6 +12,7 @@ import { readBody } from '../http.js';
 import { messageOf } from '../shared/util.js';
 import type { Pr } from '../types.js';
 import type { NotificationService } from '../application/notification-service.js';
+import type { AnalysisRunTransaction } from '../storage/analysis-history.js';
 
 type SyncResult = { live: boolean; ok: boolean; error?: string };
 type View = { found: boolean; pr: any; state: any };
@@ -40,7 +41,7 @@ export interface RequestHandlerDependencies {
   readPrSnapshot(key: string): Promise<Pr | null>;
   ensurePrLocalPath(pr: Pr): Promise<string>;
   findLivePr(key: string): Pr | undefined;
-  touch(): Promise<void>;
+  touch(analysisRun?: AnalysisRunTransaction): Promise<void>;
   detailPr(pr: Pr): any;
   resolveRepoPath(ref: any, cwd: string): Promise<string>;
   refreshPrLocked(key: string): Promise<SyncResult>;
@@ -55,7 +56,7 @@ export interface RequestHandlerDependencies {
   insertPrIfAbsent(pr: Pr): Promise<{ pr: any; state: any } | null>;
   rollbackPendingPr(pr: Pr): Promise<any>;
   removePrForDeletion(key: string): Promise<{ removed: Pr; sessionId: string } | null>;
-  maybeStartAnalysis(pr: Pr, options?: any): void;
+  maybeStartAnalysis(pr: Pr, options?: any): AnalysisRunTransaction | undefined;
   invalidateNotifyAttempts(key: string, kind?: 'review'): void;
   reviewNotificationFingerprint: typeof import('../core.js').reviewNotificationFingerprint;
   normalizeFix: typeof import('../config.js').normalizeFix;
@@ -273,8 +274,8 @@ export function createRequestHandler(deps: RequestHandlerDependencies): (req: an
             if (!pr) return null;
             if (snapshot.repoPath) pr.repoPath = snapshot.repoPath;
             if (snapshot.cwd) pr.cwd = snapshot.cwd;
-            maybeStartAnalysis(pr, { force: true });
-            await touch();
+            const analysisRun = maybeStartAnalysis(pr, { force: true });
+            await touch(analysisRun);
             return { ok: true, pr: detailPr(pr), state: snapshotState() };
           });
         });

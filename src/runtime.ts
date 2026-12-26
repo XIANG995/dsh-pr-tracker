@@ -73,6 +73,7 @@ import { createLarkGateway } from './adapters/lark.js';
 import { createRequestHandler } from './server/routes.js';
 import { NotificationService } from './application/notification-service.js';
 import type { NotificationKind } from './application/notification-attempts.js';
+import type { AnalysisRunTransaction, AnalysisRunTrigger } from './storage/analysis-history.js';
 import type { Pr } from './types.js';
 const templateListField = z.preprocess(value => {
   const list = Array.isArray(value) ? value : typeof value === 'string' ? value.split(/\r?\n/) : [];
@@ -85,7 +86,16 @@ export function apply(ctx: any, config: any): void {
   const feishu = normalizeFeishuConfig(config?.feishu);
   const state = { prs: [] as Pr[], authError: '', updatedAt: '' };
   const discovery = { repos: [] as string[], errors: [] as string[], updatedAt: '' };
-  type AnalysisJob = { generation: number; controller: AbortController; promise: Promise<void>; sessionId?: string };
+  type AnalysisJob = {
+    generation: number;
+    controller: AbortController;
+    promise: Promise<void>;
+    sessionId?: string;
+    runId: string;
+    startedAt: string;
+    trigger: AnalysisRunTrigger;
+    model: string;
+  };
   class AnalysisCancelled extends Error {
     constructor() {
       super('analysis job was cancelled');
@@ -142,14 +152,17 @@ export function apply(ctx: any, config: any): void {
       }
     })());
   // Persist an immutable snapshot in call order. Async writers can never race this snapshot.
-  const persist = (): Promise<void> => {
+  const persist = (analysisRun?: AnalysisRunTransaction): Promise<void> => {
     const snapshot = structuredClone({ prs: state.prs, authError: state.authError, updatedAt: state.updatedAt });
-    persistChain = persistChain.then(() => ensureStore().saveState(snapshot as any)).catch(error => console.warn('[dsh-pr-tracker] save state failed:', messageOf(error)));
+    const history = analysisRun ? structuredClone(analysisRun) : undefined;
+    persistChain = persistChain
+      .then(() => ensureStore().saveState(snapshot as any, history))
+      .catch(error => console.warn('[dsh-pr-tracker] save state failed:', messageOf(error)));
     return persistChain;
   };
-  const touch = async (): Promise<void> => {
+  const touch = async (analysisRun?: AnalysisRunTransaction): Promise<void> => {
     state.updatedAt = new Date().toISOString();
-    await persist();
+    await persist(analysisRun);
   };
   // Loading performs file, SQLite and Git inspection outside stateQueue. It only
   // publishes the detached result in one short transaction, so a slow or
@@ -162,21 +175,27 @@ export function apply(ctx: any, config: any): void {
       const db = ensureStore();
       const loaded: any = db.loadState();
       const prs = (loaded.prs as Pr[]).map(normalizeStoredPr);
-      let localPathsChanged = false;
+      let stateChanged = false;
       for (const pr of prs) {
+        if (pr.analysis?.status === 'running') {
+          pr.analysis.status = 'error';
+          pr.analysis.error = pr.analysis.error || '服务重启导致分析中断';
+          pr.analysis.finishedAt = pr.analysis.finishedAt || new Date().toISOString();
+          stateChanged = true;
+        }
         const before = `${pr.repoPath || ''}\u0000${pr.cwd || ''}`;
         try {
           await ensurePrLocalPath(pr);
         } catch (error) {
           console.warn('[dsh-pr-tracker] resolve local path failed:', messageOf(error));
         }
-        if (`${pr.repoPath || ''}\u0000${pr.cwd || ''}` !== before) localPathsChanged = true;
+        if (`${pr.repoPath || ''}\u0000${pr.cwd || ''}` !== before) stateChanged = true;
       }
       await stateQueue.run(async () => {
         state.prs = prs;
         state.authError = loaded.authError;
         state.updatedAt = loaded.updatedAt;
-        if (localPathsChanged) await touch();
+        if (stateChanged) await touch();
       });
     })());
   const isDirectory = async (target: string): Promise<boolean> => {
@@ -463,10 +482,10 @@ export function apply(ctx: any, config: any): void {
         syncSuggestionResolution(analysis.suggestions, pr.comments, fetched.now);
         if (isAnalysisCurrent(analysis, pr.comments)) syncAnalysisDecisions(pr.comments, analysis.items);
       }
-      maybeStartAnalysis(pr);
+      const analysisRun = maybeStartAnalysis(pr);
       void maybeNotifyReview(pr).catch(error => console.warn('[dsh-pr-tracker] review notification failed:', messageOf(error)));
       void maybeNotifyMergeable(pr).catch(error => console.warn('[dsh-pr-tracker] mergeable notification failed:', messageOf(error)));
-      await touch();
+      await touch(analysisRun);
       return { live: true, ok: true };
     });
   // The caller must hold the PR's per-key lock. Both operations fetch outside
@@ -576,36 +595,63 @@ export function apply(ctx: any, config: any): void {
       });
     return orphanSweep;
   };
-  const maybeStartAnalysis = (pr: Pr, options: any = {}): void => {
+  const analysisRunComments = (pr: Pr): unknown[] =>
+    structuredClone((pr.comments || []).filter((comment: any) => comment && isReviewComment(comment)));
+  const analysisRunModel = (): string => {
+    const model = currentConfig.analysisModel;
+    return model ? `${model.provider}/${model.model}` : '';
+  };
+  const maybeStartAnalysis = (pr: Pr, options: any = {}): AnalysisRunTransaction | undefined => {
     if ((!currentConfig.autoAnalysis && !options.force) || !pr || (pr.state !== 'open' && !options.force)) return;
+    const trigger: AnalysisRunTrigger = options.force ? 'manual' : 'auto';
     const analysis = ensureAnalysis(pr),
-      fingerprint = analysisFingerprint(pr.comments);
+      fingerprint = analysisFingerprint(pr.comments),
+      startedAt = new Date().toISOString();
+    const startRun = (): { runId: string; transaction: AnalysisRunTransaction } => {
+      const runId = randomUUID();
+      return {
+        runId,
+        transaction: {
+          start: {
+            runId,
+            prKey: pr.key,
+            trigger,
+            startedAt,
+            fingerprint,
+            headSha: String(pr.headSha || ''),
+            comments: analysisRunComments(pr)
+          }
+        }
+      };
+    };
     if (!options.force) {
       if (analysis.status === 'running') return;
       if (analysis.fingerprint === fingerprint && (analysis.status === 'done' || analysis.status === 'error')) return;
-      if (!(pr.comments || []).some((comment: any) => comment && isReviewComment(comment) && !comment.resolved)) {
-        Object.assign(analysis, { status: 'done', fingerprint, summary: '', items: [], startedAt: '', finishedAt: new Date().toISOString(), error: '' });
-        void persist();
-        return;
-      }
-      // Automatic analysis is lifetime-limited to one attempt per PR; manual re-analysis below is not limited.
-      if (analysis.autoAnalyzed) return;
     }
     if (analysisJobs.has(pr.key)) return;
+    if (!(pr.comments || []).some((comment: any) => comment && isReviewComment(comment) && !comment.resolved)) {
+      const { runId, transaction } = startRun();
+      Object.assign(analysis, { status: 'done', fingerprint, error: '' });
+      return { ...transaction, finish: { runId, status: 'skipped', finishedAt: new Date().toISOString() } };
+    }
+    // Automatic analysis is lifetime-limited to one attempt per PR; manual re-analysis below is not limited.
+    if (!options.force && analysis.autoAnalyzed) return;
     if (!options.force) analysis.autoAnalyzed = true;
     const cwd = pr.repoPath || pr.cwd || '';
     if (!cwd) {
-      Object.assign(analysis, { status: 'error', fingerprint, error: '该 PR 未找到本地代码目录，请检查列表页“配置”中的本地仓库根目录和目录模板', finishedAt: new Date().toISOString() });
-      void persist();
-      return;
+      const error = '该 PR 未找到本地代码目录，请检查列表页“配置”中的本地仓库根目录和目录模板',
+        finishedAt = new Date().toISOString(),
+        { runId, transaction } = startRun();
+      Object.assign(analysis, { status: 'error', fingerprint, error, finishedAt });
+      return { ...transaction, finish: { runId, status: 'failed', finishedAt, fingerprint, headSha: String(pr.headSha || ''), error } };
     }
-    Object.assign(analysis, { status: 'running', fingerprint, summary: '', items: [], startedAt: new Date().toISOString(), finishedAt: '', error: '' });
-    void touch();
+    const { runId, transaction } = startRun();
+    Object.assign(analysis, { status: 'running', fingerprint, startedAt, finishedAt: '', error: '' });
     const generation = ++analysisGeneration,
       controller = new AbortController();
-    const job: AnalysisJob = { generation, controller, promise: Promise.resolve() };
+    const job: AnalysisJob = { generation, controller, promise: Promise.resolve(), runId, startedAt, trigger, model: analysisRunModel() };
     job.promise = analysisChain
-      .then(() => runAnalysis(pr.key, generation, fingerprint))
+      .then(() => runAnalysis(pr.key, generation, fingerprint, runId))
       .catch(error => {
         if (!(error instanceof AnalysisCancelled)) console.warn('[dsh-pr-tracker] analysis failed:', messageOf(error));
       })
@@ -614,6 +660,7 @@ export function apply(ctx: any, config: any): void {
       });
     analysisJobs.set(pr.key, job);
     analysisChain = job.promise.catch(() => {});
+    return transaction;
   };
   const archiveAnalysisSession = async (sessionId: string): Promise<void> => {
     if (!sessionId) return;
@@ -630,9 +677,12 @@ export function apply(ctx: any, config: any): void {
     if (!pr) throw new AnalysisCancelled();
     return pr;
   };
-  const runAnalysis = async (key: string, generation: number, fingerprint: string): Promise<void> => {
+  const runAnalysis = async (key: string, generation: number, fingerprint: string, runId: string): Promise<void> => {
     let sessionId = '';
+    let runHeadSha = String(findLivePr(key)?.headSha || '');
+    let runSourceCommit = '';
     const active = analysisJobs.get(key);
+    const runModel = active?.generation === generation ? active.model : analysisRunModel();
     const controller = active?.generation === generation ? active.controller : new AbortController();
     if (!isAnalysisActive(key, generation)) controller.abort();
     const withTimeout = (ms: number): AbortSignal => AbortSignal.any([controller.signal, AbortSignal.timeout(ms)]);
@@ -641,22 +691,59 @@ export function apply(ctx: any, config: any): void {
         const pr = requireAnalysisPr(key, generation);
         return change(pr);
       });
+    const markRunCancelled = async (): Promise<void> => {
+      try {
+        await persist({
+          finish: {
+            runId,
+            status: 'cancelled',
+            finishedAt: new Date().toISOString(),
+            fingerprint,
+            headSha: runHeadSha,
+            sourceCommit: runSourceCommit,
+            sessionId,
+            model: runModel,
+            error: '分析已取消'
+          }
+        });
+      } catch (persistError) {
+        console.warn('[dsh-pr-tracker] analysis history update failed:', messageOf(persistError));
+      }
+    };
     try {
       const initial = await commit(async pr => {
         const analysis = ensureAnalysis(pr),
           previousSessionId = analysis.sessionId;
-        Object.assign(analysis, { status: 'running', fingerprint, summary: '', items: [], sessionId: '', startedAt: new Date().toISOString(), finishedAt: '', error: '' });
+        Object.assign(analysis, { status: 'running', fingerprint, sessionId: '', finishedAt: '', error: '' });
         await touch();
-        return { pr: structuredClone(pr), comments: (pr.comments || []).filter((comment: any) => comment && isReviewComment(comment) && !comment.resolved), previousSessionId };
+        return {
+          pr: structuredClone(pr),
+          comments: (pr.comments || []).filter((comment: any) => comment && isReviewComment(comment) && !comment.resolved),
+          previousSessionId,
+          headSha: String(pr.headSha || '')
+        };
       });
+      runHeadSha = initial.headSha;
       if (initial.previousSessionId) await archiveAnalysisSession(initial.previousSessionId);
       if (!isAnalysisActive(key, generation)) throw new AnalysisCancelled();
       if (initial.comments.length === 0) {
         await commit(async pr => {
-          const analysis = ensureAnalysis(pr);
-          analysis.status = 'done';
-          analysis.finishedAt = new Date().toISOString();
-          await touch();
+          const analysis = ensureAnalysis(pr),
+            finishedAt = new Date().toISOString();
+          Object.assign(analysis, { status: 'done', finishedAt, error: '' });
+          await touch({
+            finish: {
+              runId,
+              status: 'skipped',
+              finishedAt,
+              fingerprint: String(analysis.fingerprint || fingerprint),
+              headSha: String(pr.headSha || ''),
+              sourceCommit: '',
+              sessionId: String(analysis.sessionId || ''),
+              model: runModel,
+              error: ''
+            }
+          });
         });
         return;
       }
@@ -683,6 +770,7 @@ export function apply(ctx: any, config: any): void {
           });
         });
       });
+      runSourceCommit = prepared.worktree.commit;
       if (!isAnalysisActive(key, generation)) throw new AnalysisCancelled();
       const created = await createAgentSession(prepared.pr, prepared.workspace);
       sessionId = created.sessionId;
@@ -735,11 +823,31 @@ export function apply(ctx: any, config: any): void {
         analysis.suggestions = mergeAnalysisSuggestions(analysis.suggestions, raw, pr.comments, now);
         Object.assign(analysis, { summary: normalized.summary, items: normalized.items, status: 'done', finishedAt: now, error: '' });
         syncAnalysisDecisions(pr.comments, normalized.items);
-        await touch();
+        await touch({
+          finish: {
+            runId,
+            status: 'done',
+            finishedAt: now,
+            fingerprint,
+            headSha: String(pr.headSha || ''),
+            sourceCommit: runSourceCommit,
+            sessionId: String(analysis.sessionId || ''),
+            model: runModel,
+            summary: normalized.summary,
+            error: '',
+            items: normalized.items.map(item => ({
+              commentId: String(item.commentId),
+              verdict: String(item.verdict || ''),
+              reason: String(item.reason || ''),
+              suggestion: String(item.suggestion || '')
+            }))
+          }
+        });
       });
     } catch (error) {
       const cancelled = error instanceof AnalysisCancelled || !isAnalysisActive(key, generation);
       if (cancelled) {
+        await markRunCancelled();
         try {
           if (sessionId) await ctx.sessionController.cancel({ sessionId });
         } catch {
@@ -752,10 +860,23 @@ export function apply(ctx: any, config: any): void {
             analysis.status = 'error';
             analysis.error = messageOf(error);
             analysis.finishedAt = new Date().toISOString();
-            await touch();
+            await touch({
+              finish: {
+                runId,
+                status: 'failed',
+                finishedAt: analysis.finishedAt,
+                fingerprint,
+                headSha: String(pr.headSha || ''),
+                sourceCommit: runSourceCommit,
+                sessionId: String(analysis.sessionId || ''),
+                model: runModel,
+                error: analysis.error
+              }
+            });
           });
         } catch (commitError) {
           if (!(commitError instanceof AnalysisCancelled)) throw commitError;
+          await markRunCancelled();
         }
         try {
           if (sessionId) await ctx.sessionController.cancel({ sessionId });
