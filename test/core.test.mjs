@@ -31,8 +31,10 @@ import {
   isWithinPollWindow,
   MERGEABLE_CONFIRMATION_MS,
   mergeableNotificationFingerprint,
+  mergeAnalysisSuggestions,
   needsFixComments,
   normalizeAnalysis,
+  normalizeAgentSuggestion,
   normalizeComment,
   normalizePathTemplates,
   normalizePollWindowTime,
@@ -46,6 +48,7 @@ import {
   summarizePipeline,
   summarizePipelineForHead,
   syncAnalysisDecisions,
+  syncSuggestionResolution,
   validatePathTemplate,
   worktreeDirName
 } from '../dist/core.js';
@@ -992,7 +995,7 @@ test('automatic analysis is marked once and respects explicit new-format records
   assert.equal(autoAnalysisUsed({ status: 'done', autoAnalyzed: true }), true);
   // A manual analysis is explicit and must not consume the automatic attempt.
   assert.equal(autoAnalysisUsed({ status: 'done', autoAnalyzed: false, sessionId: 'manual', summary: 'done' }), false);
-  // Legacy records have no marker: infer whether a real analysis already happened.
+  // Without a marker, infer whether a real analysis already happened from existing work.
   assert.equal(autoAnalysisUsed({ status: 'done', summary: '', items: [], sessionId: '', startedAt: '', finishedAt: 't' }), false);
   assert.equal(autoAnalysisUsed({ status: 'done', summary: 'found issue' }), true);
   assert.equal(autoAnalysisUsed({ status: 'done', items: [{ commentId: 'c1' }] }), true);
@@ -1292,4 +1295,109 @@ test('analysis and fix prompts distinguish workspace, analysis and fix directori
   });
   assert.match(onDemand, /如确需运行构建、测试或类型检查/);
   assert.match(onDemand, /不要复制或链接本地 node_modules/);
+});
+
+test('agent suggestion normalization accepts alternate keys and keeps full text', () => {
+  const reason = `完整依据\n${'不截断'.repeat(500)}`;
+  assert.deepEqual(
+    normalizeAgentSuggestion({
+      comment_id: 'c1',
+      decision: '需修复',
+      explanation: reason,
+      fix: '修改 `src/a.ts` 并补充回归测试',
+      resolved: true,
+      updated_at: '2026-12-26T10:00:00.000Z'
+    }),
+    {
+      commentId: 'c1',
+      verdict: 'needs-fix',
+      reason,
+      suggestion: '修改 `src/a.ts` 并补充回归测试',
+      resolved: true,
+      updatedAt: '2026-12-26T10:00:00.000Z'
+    }
+  );
+  assert.equal(normalizeAgentSuggestion({ commentId: 'c2', resolved: 1 }).resolved, false);
+  assert.equal(normalizeAgentSuggestion({ commentId: '' }), null);
+  assert.equal(normalizeAgentSuggestion(null), null);
+});
+
+test('agent suggestions merge only returned review comments and preserve omitted results', () => {
+  const comments = [
+    { id: 'c1', body: '请修复这个缺陷', isAi: true, resolved: false },
+    { id: 'c2', body: '请修复这个缺陷', isAi: true, resolved: false },
+    { id: 'c3', body: '请修复这个缺陷', isAi: true, resolved: true },
+    { id: 'c4', body: 'AI 代码检视正在进行中，请稍候', isAi: true, resolved: false }
+  ];
+  const existing = [
+    { commentId: 'c1', verdict: 'needs-fix', reason: '旧依据', suggestion: '旧建议', resolved: false, updatedAt: 't0' },
+    { commentId: 'gone', verdict: 'no-fix', reason: '保留已删评论', suggestion: '保留建议', resolved: false, updatedAt: 't-old' }
+  ];
+  const raw = {
+    items: [
+      { commentId: 'c1', verdict: 'needs-fix', reason: '旧依据', suggestion: '旧建议' },
+      { commentId: 'c2', verdict: 'no-fix', reason: '说明', suggestion: '可不改' },
+      { commentId: 'c3', verdict: 'needs-fix', reason: '已解决结论', suggestion: '保留依据' },
+      { commentId: 'c4', verdict: 'no-fix', reason: '占位不是建议', suggestion: '' },
+      { commentId: 'ghost', verdict: 'needs-fix', reason: '已删评论', suggestion: '' }
+    ]
+  };
+
+  const first = mergeAnalysisSuggestions(existing, raw, comments, 't1');
+  assert.deepEqual(first.map(item => item.commentId), ['c1', 'gone', 'c2', 'c3']);
+  assert.equal(first.find(item => item.commentId === 'c1').updatedAt, 't0');
+  assert.equal(first.find(item => item.commentId === 'gone').reason, '保留已删评论');
+  assert.equal(first.find(item => item.commentId === 'c2').updatedAt, 't1');
+  assert.equal(first.find(item => item.commentId === 'c2').resolved, false);
+  assert.equal(first.find(item => item.commentId === 'c3').resolved, true);
+  assert.equal(first.find(item => item.commentId === 'c4'), undefined);
+  assert.equal(first.find(item => item.commentId === 'ghost'), undefined);
+
+  const rawNext = {
+    items: [{ commentId: 'c1', verdict: 'needs-fix', reason: '新依据', suggestion: '新建议' }]
+  };
+  const normalized = normalizeAnalysis(rawNext, comments);
+  assert.equal(normalized.items.find(item => item.commentId === 'c2').verdict, 'uncertain');
+  const second = mergeAnalysisSuggestions(first, rawNext, comments, 't2');
+  assert.deepEqual(second.find(item => item.commentId === 'c1'), {
+    commentId: 'c1',
+    verdict: 'needs-fix',
+    reason: '新依据',
+    suggestion: '新建议',
+    resolved: false,
+    updatedAt: 't2'
+  });
+  assert.deepEqual(second.find(item => item.commentId === 'c2'), first.find(item => item.commentId === 'c2'));
+  assert.equal(second.length, 4);
+});
+
+test('suggestion resolution follows comment state without touching agent judgment or manual choice', () => {
+  const suggestions = [
+    { commentId: 'c1', verdict: 'needs-fix', reason: '完整依据', suggestion: '完整建议', resolved: false, updatedAt: 't0' },
+    { commentId: 'gone', verdict: 'no-fix', reason: '保留', suggestion: '保留', resolved: false, updatedAt: 't-old' }
+  ];
+  const comments = [
+    { id: 'c1', body: '请修复这个缺陷', isAi: true, resolved: true, manualDecision: true, decision: 'needs-fix' }
+  ];
+
+  assert.equal(syncSuggestionResolution(suggestions, comments, 't1'), true);
+  assert.deepEqual(suggestions[0], {
+    commentId: 'c1',
+    verdict: 'needs-fix',
+    reason: '完整依据',
+    suggestion: '完整建议',
+    resolved: true,
+    updatedAt: 't1'
+  });
+  assert.equal(suggestions[1].resolved, false);
+  assert.equal(syncSuggestionResolution(suggestions, comments, 't2'), false);
+  assert.equal(suggestions[0].updatedAt, 't1');
+
+  comments[0].resolved = false;
+  assert.equal(syncSuggestionResolution(suggestions, comments, 't3'), true);
+  assert.equal(suggestions[0].resolved, false);
+  assert.equal(suggestions[0].updatedAt, 't3');
+  assert.equal(suggestions[0].verdict, 'needs-fix');
+  assert.equal(comments[0].decision, 'needs-fix');
+  assert.equal(syncSuggestionResolution(null, comments, 't4'), false);
 });

@@ -294,6 +294,194 @@ async function runAnalysisScenario() {
   }
 }
 
+async function runSuggestionsScenario() {
+  let waitCalls = 0;
+  let secondStarted;
+  const secondStartedPromise = new Promise(resolve => (secondStarted = resolve));
+  let releaseSecond;
+  const secondGate = new Promise(resolve => (releaseSecond = resolve));
+  const analysisResult = raw => ({
+    reason: 'idle',
+    output: {
+      records: [{ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: JSON.stringify(raw) }] } } }]
+    }
+  });
+  const runtime = await setupRuntime(async () => {
+    waitCalls += 1;
+    if (waitCalls === 1) {
+      return analysisResult({
+        summary: 'first reviewed comment',
+        items: [{ commentId: 'c1', verdict: 'needs-fix', reason: reason1, suggestion: suggestion1 }]
+      });
+    }
+    if (waitCalls === 2) {
+      secondStarted();
+      await secondGate;
+      return analysisResult({
+        summary: 'second reviewed comment',
+        items: [{ commentId: 'c2', verdict: 'no-fix', reason: reason2, suggestion: suggestion2 }]
+      });
+    }
+    return { reason: 'idle', output: { records: [] } };
+  });
+  await createFakeGitcode(runtime.commentsFile);
+  const { api, key, c1, c2, commentsFile } = runtime;
+  const detailUrl = `/pr?key=${encodeURIComponent(key)}`;
+  const reason1 = `第一轮完整依据\n${'不截断'.repeat(400)}`;
+  const suggestion1 = '修改 `src.txt`，并保留完整建议\n第二行';
+  const reason2 = '第二轮对 c2 的判断依据';
+  const suggestion2 = '无需修改，仅补充说明';
+  const readDetail = async () => {
+    const response = await request(api, 'GET', detailUrl);
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    return response.body.pr;
+  };
+  const readSuggestion = (pr, commentId) => {
+    const suggestion = pr.analysis.suggestions.find(item => item.commentId === commentId);
+    assert.ok(suggestion, `missing suggestion for ${commentId}`);
+    return suggestion;
+  };
+  try {
+    // Both comments are live and unresolved before the first analysis.
+    await fs.writeFile(commentsFile, JSON.stringify([c1, c2]), 'utf8');
+    let pulled = await request(api, 'POST', '/pull', { key });
+    assert.equal(pulled.status, 200, JSON.stringify(pulled.body));
+    assert.deepEqual(pulled.body.pr.comments.map(comment => comment.id), ['c1', 'c2']);
+
+    let started = await request(api, 'POST', '/analyze', { key });
+    assert.equal(started.status, 200, JSON.stringify(started.body));
+    await waitFor(async () => (await readDetail()).analysis.status === 'done', 'first suggestion analysis', 8000);
+    let pr = await readDetail();
+    assert.deepEqual(
+      pr.analysis.items.map(item => [item.commentId, item.verdict]),
+      [
+        ['c1', 'needs-fix'],
+        ['c2', 'uncertain']
+      ]
+    );
+    // Only the comment actually returned by the agent gets a durable suggestion;
+    // the uncertain item for c2 is a display placeholder, not a stored result.
+    assert.equal(pr.analysis.suggestions.length, 1);
+    let c1Suggestion = readSuggestion(pr, 'c1');
+    assert.equal(c1Suggestion.verdict, 'needs-fix');
+    assert.equal(c1Suggestion.reason, reason1);
+    assert.equal(c1Suggestion.suggestion, suggestion1);
+    assert.equal(c1Suggestion.resolved, false);
+    assert.ok(c1Suggestion.updatedAt);
+    const firstUpdatedAt = c1Suggestion.updatedAt;
+
+    await new Promise(resolve => setTimeout(resolve, 5));
+    await fs.writeFile(commentsFile, JSON.stringify([{ ...c1, resolved: true }, c2]), 'utf8');
+    pulled = await request(api, 'POST', '/pull', { key });
+    assert.equal(pulled.status, 200, JSON.stringify(pulled.body));
+    assert.equal(pulled.body.pr.comments.find(comment => comment.id === 'c1').resolved, true);
+    pr = await readDetail();
+    c1Suggestion = readSuggestion(pr, 'c1');
+    assert.equal(c1Suggestion.resolved, true);
+    assert.equal(c1Suggestion.verdict, 'needs-fix');
+    assert.equal(c1Suggestion.reason, reason1);
+    assert.equal(c1Suggestion.suggestion, suggestion1);
+    assert.notEqual(c1Suggestion.updatedAt, firstUpdatedAt);
+    const resolvedUpdatedAt = c1Suggestion.updatedAt;
+
+    started = await request(api, 'POST', '/analyze', { key });
+    assert.equal(started.status, 200, JSON.stringify(started.body));
+    await Promise.race([
+      secondStartedPromise,
+      new Promise((_, reject) => {
+        const timer = setTimeout(() => reject(new Error('second suggestion analysis did not reach session wait')), 8000);
+        timer.unref();
+      })
+    ]);
+    pr = await readDetail();
+    assert.deepEqual(pr.analysis.items, []);
+    assert.equal(pr.analysis.suggestions.length, 1);
+    c1Suggestion = readSuggestion(pr, 'c1');
+    assert.equal(c1Suggestion.resolved, true);
+    assert.equal(c1Suggestion.reason, reason1);
+    assert.equal(c1Suggestion.updatedAt, resolvedUpdatedAt);
+
+    releaseSecond();
+    await waitFor(
+      async () => {
+        const current = await readDetail();
+        return waitCalls >= 2 && ['done', 'error'].includes(current.analysis.status);
+      },
+      'second suggestion analysis',
+      8000
+    );
+    pr = await readDetail();
+    assert.equal(pr.analysis.status, 'done', pr.analysis.error || JSON.stringify(pr.analysis));
+    assert.deepEqual(
+      pr.analysis.items.map(item => [item.commentId, item.verdict]),
+      [['c2', 'no-fix']]
+    );
+    assert.equal(pr.analysis.suggestions.length, 2);
+    const firstAfter = readSuggestion(pr, 'c1');
+    assert.equal(firstAfter.reason, reason1);
+    assert.equal(firstAfter.suggestion, suggestion1);
+    assert.equal(firstAfter.resolved, true);
+    assert.equal(firstAfter.updatedAt, resolvedUpdatedAt);
+    let c2Suggestion = readSuggestion(pr, 'c2');
+    assert.equal(c2Suggestion.verdict, 'no-fix');
+    assert.equal(c2Suggestion.reason, reason2);
+    assert.equal(c2Suggestion.suggestion, suggestion2);
+    assert.equal(c2Suggestion.resolved, false);
+    assert.ok(c2Suggestion.updatedAt);
+    const c2UpdatedAt = c2Suggestion.updatedAt;
+
+    // A manual repair choice changes the comment decision only; the durable
+    // agent judgment keeps its original verdict and text.
+    const decided = await request(api, 'POST', '/decision', { key, commentId: c2.id, decision: 'needs-fix' });
+    assert.equal(decided.status, 200, JSON.stringify(decided.body));
+    assert.equal(decided.body.pr.comments.find(comment => comment.id === c2.id).decision, 'needs-fix');
+    pr = await readDetail();
+    c2Suggestion = readSuggestion(pr, 'c2');
+    assert.equal(c2Suggestion.verdict, 'no-fix');
+    assert.equal(c2Suggestion.reason, reason2);
+    assert.equal(c2Suggestion.suggestion, suggestion2);
+    assert.equal(c2Suggestion.resolved, false);
+    assert.equal(c2Suggestion.updatedAt, c2UpdatedAt);
+
+    // Removing a comment from the latest pull must not erase its suggestion.
+    await fs.writeFile(commentsFile, JSON.stringify([c2]), 'utf8');
+    pulled = await request(api, 'POST', '/pull', { key });
+    assert.equal(pulled.status, 200, JSON.stringify(pulled.body));
+    assert.deepEqual(pulled.body.pr.comments.map(comment => comment.id), ['c2']);
+    pr = await readDetail();
+    assert.equal(pr.analysis.suggestions.length, 2);
+    assert.equal(readSuggestion(pr, 'c1').reason, reason1);
+
+    // A later failed analysis clears the transient snapshot but keeps every
+    // previously stored suggestion untouched.
+    started = await request(api, 'POST', '/analyze', { key });
+    assert.equal(started.status, 200, JSON.stringify(started.body));
+    await waitFor(async () => (await readDetail()).analysis.status === 'error', 'failed suggestion analysis', 8000);
+    pr = await readDetail();
+    assert.equal(pr.analysis.status, 'error');
+    assert.ok(pr.analysis.error);
+    assert.deepEqual(pr.analysis.items, []);
+    assert.equal(pr.analysis.suggestions.length, 2);
+    assert.deepEqual(readSuggestion(pr, 'c1'), firstAfter);
+    assert.deepEqual(readSuggestion(pr, 'c2'), c2Suggestion);
+
+    // The durable rows, not just the runtime response, contain the history.
+    const { openStore } = await import('../dist/store.js');
+    const { DB_FILE } = await import('../dist/locations.js');
+    const stored = openStore(DB_FILE);
+    try {
+      const savedPr = stored.loadState().prs.find(item => item.key === key);
+      assert.deepEqual(savedPr.analysis.suggestions, pr.analysis.suggestions);
+    } finally {
+      stored.close();
+    }
+    console.log('[regressions-harness] suggestions survive pulls, updates, restart-ready storage and failures');
+  } finally {
+    releaseSecond();
+    await runtime.shutdown();
+  }
+}
+
 async function runFixScenario() {
   const { createRequestHandler } = await import('../dist/server/routes.js');
   const { SerialQueue } = await import('../dist/shared/serial-queue.js');
@@ -429,6 +617,7 @@ try {
   if (scenario === 'fix') await runFixScenario();
   else if (scenario === 'refresh') await runRefreshScenario();
   else if (scenario === 'analysis') await runAnalysisScenario();
+  else if (scenario === 'suggestions') await runSuggestionsScenario();
   else throw new Error(`Unknown scenario: ${scenario}`);
 } finally {
   await fs.rm(temp, { recursive: true, force: true });

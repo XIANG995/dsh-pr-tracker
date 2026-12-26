@@ -12,6 +12,11 @@ export interface AnalysisItem {
   reason: string;
   suggestion: string;
 }
+/** Durable suggestion text plus the last push-for-review resolution state seen from GitCode. */
+export interface AgentSuggestion extends AnalysisItem {
+  resolved: boolean;
+  updatedAt: string;
+}
 export interface NormalizedAnalysis {
   summary: string;
   items: AnalysisItem[];
@@ -26,7 +31,7 @@ export function isAnalysisCurrent(analysis: unknown, comments: unknown): boolean
   return prop(analysis, 'status') === 'done' && prop(analysis, 'fingerprint') === analysisFingerprint(comments);
 }
 
-/** Whether this PR has used its single automatic analysis; legacy records are inferred from prior work. */
+/** Whether this PR has used its single automatic analysis; records without a marker are inferred from existing work. */
 export function autoAnalysisUsed(analysis: unknown): boolean {
   const value = rec(analysis);
   if (typeof value.autoAnalyzed === 'boolean') return value.autoAnalyzed;
@@ -95,7 +100,7 @@ function normalizeVerdict(value: unknown): Verdict {
   if (/no[-_\s]?fix|无需|忽略/.test(text)) return 'no-fix';
   return 'uncertain';
 }
-export function normalizeAnalysis(raw: unknown, comments: unknown): NormalizedAnalysis {
+function returnedAnalysisItems(raw: unknown): AnalysisItem[] {
   const source = rec(raw),
     rawItems = Array.isArray(source.items) ? source.items : arrOf(source.comments),
     byId = new Map<string, AnalysisItem>();
@@ -110,9 +115,79 @@ export function normalizeAnalysis(raw: unknown, comments: unknown): NormalizedAn
       suggestion: String(item.suggestion ?? item.fix ?? '')
     });
   }
+  return [...byId.values()];
+}
+export function normalizeAnalysis(raw: unknown, comments: unknown): NormalizedAnalysis {
+  const source = rec(raw),
+    byId = new Map(returnedAnalysisItems(raw).map(item => [item.commentId, item] as const));
   const unresolved = arrOf<Obj>(comments).filter(comment => comment && isReviewComment(comment) && !comment.resolved);
   const items = unresolved.map(comment => byId.get(String(comment.id)) ?? { commentId: String(comment.id), verdict: 'uncertain' as const, reason: 'Agent 未返回该意见的判定', suggestion: '' });
   return { summary: String(source.summary ?? source.overview ?? ''), items };
+}
+/** Normalize one stored/suggested item without inventing a placeholder for a missing agent result. */
+export function normalizeAgentSuggestion(raw: unknown): AgentSuggestion | null {
+  if (!isObject(raw)) return null;
+  const id = String(raw.commentId ?? raw.comment_id ?? raw.id ?? '');
+  if (!id) return null;
+  return {
+    commentId: id,
+    verdict: normalizeVerdict(raw.verdict ?? raw.decision ?? raw.result),
+    reason: String(raw.reason ?? raw.explanation ?? ''),
+    suggestion: String(raw.suggestion ?? raw.fix ?? ''),
+    resolved: raw.resolved === true,
+    updatedAt: String(raw.updatedAt ?? raw.updated_at ?? '')
+  };
+}
+function normalizedSuggestions(raw: unknown): AgentSuggestion[] {
+  const byId = new Map<string, AgentSuggestion>();
+  for (const item of arrOf(raw)) {
+    const normalized = normalizeAgentSuggestion(item);
+    if (normalized && !byId.has(normalized.commentId)) byId.set(normalized.commentId, normalized);
+  }
+  return [...byId.values()];
+}
+/**
+ * Merge only comments the agent actually returned. Missing results and placeholder
+ * items in a new analysis snapshot never erase earlier durable suggestions, and a
+ * restart/failure can leave the previous suggestions in place untouched.
+ */
+export function mergeAnalysisSuggestions(existing: unknown, raw: unknown, comments: unknown, now: string): AgentSuggestion[] {
+  const suggestions = normalizedSuggestions(existing),
+    byId = new Map(suggestions.map(item => [item.commentId, item] as const)),
+    currentComments = new Map(arrOf<Obj>(comments).filter(isObject).map(comment => [String(comment.id ?? ''), comment] as const));
+  for (const item of returnedAnalysisItems(raw)) {
+    const comment = currentComments.get(item.commentId);
+    if (!comment || !isReviewComment(comment)) continue;
+    const resolved = comment.resolved === true,
+      previous = byId.get(item.commentId);
+    if (previous) {
+      const changed = previous.verdict !== item.verdict || previous.reason !== item.reason || previous.suggestion !== item.suggestion || previous.resolved !== resolved;
+      Object.assign(previous, item, { resolved, updatedAt: changed ? now : previous.updatedAt });
+    } else {
+      const created: AgentSuggestion = { ...item, resolved, updatedAt: now };
+      suggestions.push(created);
+      byId.set(item.commentId, created);
+    }
+  }
+  return suggestions;
+}
+/** Update resolution from the latest comment pull without changing verdict, text or manual decisions. */
+export function syncSuggestionResolution(suggestions: unknown, comments: unknown, now?: string): boolean {
+  if (!Array.isArray(suggestions)) return false;
+  const currentComments = new Map(arrOf<Obj>(comments).filter(isObject).map(comment => [String(comment.id ?? ''), comment] as const));
+  let changed = false;
+  for (const suggestion of suggestions) {
+    if (!isObject(suggestion)) continue;
+    const comment = currentComments.get(String(suggestion.commentId ?? ''));
+    if (!comment) continue;
+    const resolved = comment.resolved === true;
+    if (suggestion.resolved !== resolved) {
+      suggestion.resolved = resolved;
+      if (now) suggestion.updatedAt = now;
+      changed = true;
+    }
+  }
+  return changed;
 }
 export function syncAnalysisDecisions(comments: unknown, items: unknown): boolean {
   const byId = new Map(arrOf(items).map(item => [String(prop(item, 'commentId') ?? ''), item] as const));

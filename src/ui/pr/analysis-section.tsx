@@ -19,6 +19,7 @@ export function AnalysisSection({
   analyze: () => void;
 }) {
   const analysisItems = new Map((analysis.items || []).map(item => [String(item.commentId), item]));
+  const analysisSuggestions = new Map((analysis.suggestions || []).map(item => [String(item.commentId), item]));
   const analysisComments = (pr.comments || []).filter(comment => comment.isReview);
   return (
     <section className="section">
@@ -82,12 +83,18 @@ export function AnalysisSection({
                 <th>{t('table.position')}</th>
                 <th>{t('table.verdict')}</th>
                 <th>{t('table.reason')}</th>
+                <th>{t('table.resolved')}</th>
               </tr>
             </thead>
             <tbody>
               {analysisComments.map(comment => {
-                const item = analysisItems.get(String(comment.id));
-                const verdict = comment.resolved ? 'resolved' : item ? item.verdict : 'pending';
+                const suggestion = analysisSuggestions.get(String(comment.id));
+                // Durable suggestions survive a new analysis run and are updated only
+                // for comments the agent actually returned. They are the display source;
+                // analysis.items remains the snapshot of the latest completed run.
+                const item = suggestion ?? analysisItems.get(String(comment.id));
+                const verdict = item ? item.verdict : 'pending';
+                const resolved = suggestion ? Boolean(suggestion.resolved) : Boolean(comment.resolved);
                 const excerpt = commentExcerpt(comment.body);
                 return (
                   <tr key={comment.id}>
@@ -108,9 +115,7 @@ export function AnalysisSection({
                       {comment.manualDecision ? <span className="meta manualNote">manual</span> : null}
                     </td>
                     <td>
-                      {comment.resolved ? (
-                        <span className="meta">{t('resolved')}</span>
-                      ) : item ? (
+                      {item ? (
                         <>
                           {item.reason ? (
                             <div className="analysisReason">
@@ -122,6 +127,9 @@ export function AnalysisSection({
                       ) : (
                         <span className="meta">{analysis.status === 'running' ? t('analyzing') : t('analysisPending')}</span>
                       )}
+                    </td>
+                    <td>
+                      <Badge tone={resolved ? 'resolved' : 'neutral'}>{resolved ? t('resolved') : t('unresolved')}</Badge>
                     </td>
                   </tr>
                 );

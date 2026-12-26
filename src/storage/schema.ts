@@ -1,13 +1,17 @@
 /**
- * Relational storage (schema version 3).
+ * Relational storage.
  *
  * Every PR and its pipeline runs, comments, analysis and notification records
  * have their own SQLite rows. Columns used by the tracker are typed and
  * queryable. `extra_json` holds only additive, unknown fields from a single
- * entity (never the complete tracker state) so newer plugin payloads survive a
- * downgrade/upgrade round trip. `null_fields_json` is a small presence marker:
+ * entity (never the complete tracker state) so unknown plugin payload fields
+ * survive a save/load round trip. `null_fields_json` is a small presence marker:
  * SQLite stores both an absent field and an explicit null as NULL, so it lists
  * the columns that were explicitly null and must be restored as `null`.
+ *
+ * Durable agent suggestions are keyed by PR and review comment. They are
+ * separate from `tracker_analysis_items`, which is only the latest analysis
+ * snapshot and may be cleared when a new analysis starts.
  */
 
 export type ColumnKind = 'text' | 'bool' | 'any' | 'json';
@@ -180,6 +184,20 @@ export const ANALYSIS_ITEM_SPEC: TableSpec = {
   extras: true
 };
 
+export const AGENT_SUGGESTION_SPEC: TableSpec = {
+  name: 'tracker_agent_suggestions',
+  primaryKey: ['pr_key', 'commentId'],
+  fields: {
+    commentId: 'text',
+    verdict: 'text',
+    reason: 'text',
+    suggestion: 'text',
+    resolved: 'bool',
+    updatedAt: 'text'
+  },
+  extras: true
+};
+
 export const NOTIFICATION_SPEC: TableSpec = {
   name: 'tracker_notifications',
   primaryKey: ['pr_key', 'kind'],
@@ -202,6 +220,7 @@ export const CHILD_SPECS = {
   comments: COMMENT_SPEC,
   analysis: ANALYSIS_SPEC,
   items: ANALYSIS_ITEM_SPEC,
+  suggestions: AGENT_SUGGESTION_SPEC,
   notifications: NOTIFICATION_SPEC
 } as const;
 
@@ -285,6 +304,15 @@ export const NORMALIZED_SCHEMA_SQL = `
     PRIMARY KEY (pr_key, ordinal)
   );
 
+  CREATE TABLE IF NOT EXISTS tracker_agent_suggestions (
+    pr_key TEXT NOT NULL REFERENCES tracker_prs(key) ON DELETE CASCADE,
+    commentId TEXT NOT NULL,
+    verdict TEXT, reason TEXT, suggestion TEXT, resolved INTEGER, updatedAt TEXT,
+    extra_json TEXT NOT NULL DEFAULT '{}',
+    null_fields_json TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (pr_key, commentId)
+  );
+
   CREATE TABLE IF NOT EXISTS tracker_notifications (
     pr_key TEXT NOT NULL REFERENCES tracker_prs(key) ON DELETE CASCADE,
     kind TEXT NOT NULL,
@@ -301,6 +329,7 @@ export const NORMALIZED_SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS idx_tracker_runs_identity ON tracker_pipeline_runs(pr_key, id);
   CREATE INDEX IF NOT EXISTS idx_tracker_comments_decision ON tracker_comments(pr_key, decision);
   CREATE INDEX IF NOT EXISTS idx_tracker_comments_id ON tracker_comments(pr_key, id);
+  CREATE INDEX IF NOT EXISTS idx_tracker_agent_suggestions_resolved ON tracker_agent_suggestions(pr_key, resolved);
   CREATE INDEX IF NOT EXISTS idx_tracker_notifications_kind ON tracker_notifications(kind);
 `;
 

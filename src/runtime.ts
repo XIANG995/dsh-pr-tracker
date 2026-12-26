@@ -20,6 +20,7 @@ import {
   isPollWindowTime,
   isReviewComment,
   isWithinPollWindow,
+  mergeAnalysisSuggestions,
   mergeDiscoveryRepos,
   normalizeAnalysis,
   normalizeComment,
@@ -34,6 +35,7 @@ import {
   reviewNotificationFingerprint,
   summarizePipelineForHead,
   syncAnalysisDecisions,
+  syncSuggestionResolution,
   validatePathTemplate,
   worktreeDirName
 } from './core.js';
@@ -299,6 +301,7 @@ export function apply(ctx: any, config: any): void {
   };
   const ensureAnalysis = (pr: Pr): Pr => {
     if (!pr.analysis || typeof pr.analysis !== 'object') pr.analysis = emptyAnalysis();
+    if (!Array.isArray(pr.analysis.suggestions)) pr.analysis.suggestions = [];
     return Object.assign(pr.analysis, {
       worktreeDir: typeof pr.analysis.worktreeDir === 'string' ? pr.analysis.worktreeDir : '',
       sourceCommit: typeof pr.analysis.sourceCommit === 'string' ? pr.analysis.sourceCommit : '',
@@ -457,8 +460,13 @@ export function apply(ctx: any, config: any): void {
         return { ...comment, manualDecision: Boolean(old.manualDecision), decision, isNew: old.body === comment.body ? Boolean(old.isNew) : comment.isReview };
       });
       pr.commentsError = '';
-      const analysis = pr.analysis;
-      if (analysis && isAnalysisCurrent(analysis, pr.comments)) syncAnalysisDecisions(pr.comments, analysis.items);
+      if (pr.analysis) {
+        const analysis = ensureAnalysis(pr);
+        // Resolution is independent from the verdict table: update durable marks
+        // on every successful pull, even when the latest analysis is stale.
+        syncSuggestionResolution(analysis.suggestions, pr.comments, fetched.now);
+        if (isAnalysisCurrent(analysis, pr.comments)) syncAnalysisDecisions(pr.comments, analysis.items);
+      }
       maybeStartAnalysis(pr);
       void maybeNotifyReview(pr).catch(error => console.warn('[dsh-pr-tracker] review notification failed:', messageOf(error)));
       void maybeNotifyMergeable(pr).catch(error => console.warn('[dsh-pr-tracker] mergeable notification failed:', messageOf(error)));
@@ -725,9 +733,11 @@ export function apply(ctx: any, config: any): void {
       await commit(async pr => {
         // The agent ran against a snapshot, but the result must be reconciled
         // with the comments that still exist when it commits.
-        const normalized = normalizeAnalysis(raw, pr.comments);
-        const analysis = ensureAnalysis(pr);
-        Object.assign(analysis, { summary: normalized.summary, items: normalized.items, status: 'done', finishedAt: new Date().toISOString(), error: '' });
+        const normalized = normalizeAnalysis(raw, pr.comments),
+          analysis = ensureAnalysis(pr),
+          now = new Date().toISOString();
+        analysis.suggestions = mergeAnalysisSuggestions(analysis.suggestions, raw, pr.comments, now);
+        Object.assign(analysis, { summary: normalized.summary, items: normalized.items, status: 'done', finishedAt: now, error: '' });
         syncAnalysisDecisions(pr.comments, normalized.items);
         await touch();
       });

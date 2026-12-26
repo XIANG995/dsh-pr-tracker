@@ -1,4 +1,13 @@
-import { analysisFingerprint, autoAnalysisUsed, isAiReviewPending, isPrMergeable, normalizeComment } from './core.js';
+import {
+  analysisFingerprint,
+  autoAnalysisUsed,
+  isAiReviewPending,
+  isPrMergeable,
+  normalizeAgentSuggestion,
+  normalizeComment,
+  syncSuggestionResolution,
+  type AgentSuggestion
+} from './core.js';
 import { emptyPipeline, normalizeFix, normalizeNotify, type Pr } from './config.js';
 import { asRecord } from './shared/util.js';
 
@@ -29,6 +38,14 @@ export function normalizeStoredPr(pr: Pr): Pr {
     usedLatest: raw.usedLatest === true,
     autoAnalyzed: autoAnalysisUsed(raw)
   };
+  const hasStoredSuggestions = Array.isArray(raw.suggestions),
+    storedSuggestions = new Map<string, AgentSuggestion>();
+  if (hasStoredSuggestions) {
+    for (const value of raw.suggestions) {
+      const suggestion = normalizeAgentSuggestion(value);
+      if (suggestion && !storedSuggestions.has(suggestion.commentId)) storedSuggestions.set(suggestion.commentId, suggestion);
+    }
+  }
   if (analysis.status === 'running') {
     analysis.status = 'idle';
     analysis.startedAt = '';
@@ -70,6 +87,21 @@ export function normalizeStoredPr(pr: Pr): Pr {
         return { ...normalized, decision, manualDecision: Boolean(comment?.manualDecision), isNew: Boolean(comment?.isNew) };
       })
     : [];
+  if (hasStoredSuggestions) {
+    const suggestions = [...storedSuggestions.values()];
+    syncSuggestionResolution(suggestions, comments);
+    analysis.suggestions = suggestions;
+  } else {
+    // Fallback for callers providing only analysis items; derive the live
+    // resolved state from the current comments.
+    const byId = new Map(comments.map((comment: any) => [String(comment.id), comment])),
+      fallback = new Map<string, AgentSuggestion>();
+    for (const item of items) {
+      if (fallback.has(item.commentId)) continue;
+      fallback.set(item.commentId, { ...item, resolved: Boolean(byId.get(item.commentId)?.resolved), updatedAt: '' });
+    }
+    analysis.suggestions = [...fallback.values()];
+  }
   const { ...restPr } = pr || {},
     headRepo = String(pr?.headRepo || pr?.repo || '');
   return {
@@ -160,6 +192,7 @@ export function detailPr(pr: Pr): Pr {
       fingerprint: analysis.fingerprint || '',
       summary: analysis.summary || '',
       items: Array.isArray(analysis.items) ? analysis.items.map((item: any) => ({ ...item })) : [],
+      suggestions: Array.isArray(analysis.suggestions) ? analysis.suggestions.map((item: any) => ({ ...item })) : [],
       sessionId: analysis.sessionId || '',
       startedAt: analysis.startedAt || '',
       finishedAt: analysis.finishedAt || '',

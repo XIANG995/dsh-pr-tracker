@@ -76,7 +76,7 @@ export function normalizeRuntimeConfig(raw: unknown, base?: unknown): RuntimeCon
 export const normalizeFeishuConfig = (raw: unknown): FeishuConfig => feishuConfigSchema.parse(asRecord(raw));
 export const normalizeNotify = (raw: unknown): NotifyState => notifySchema.parse(raw);
 export function emptyAnalysis(): Pr {
-  return { status: 'idle', fingerprint: '', summary: '', items: [], sessionId: '', startedAt: '', finishedAt: '', error: '', worktreeDir: '', sourceCommit: '', usedLatest: false, autoAnalyzed: false };
+  return { status: 'idle', fingerprint: '', summary: '', items: [], suggestions: [], sessionId: '', startedAt: '', finishedAt: '', error: '', worktreeDir: '', sourceCommit: '', usedLatest: false, autoAnalyzed: false };
 }
 export const emptyPipeline = (): Pr => ({ runs: [], status: 'none', updatedAt: '', error: '' });
 

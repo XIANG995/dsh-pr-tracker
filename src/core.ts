@@ -22,11 +22,14 @@ export {
   autoAnalysisUsed,
   extractAnalysisFromRecords,
   isAnalysisCurrent,
+  mergeAnalysisSuggestions,
+  normalizeAgentSuggestion,
   normalizeAnalysis,
   parseAnalysisJson,
-  syncAnalysisDecisions
+  syncAnalysisDecisions,
+  syncSuggestionResolution
 } from './domain/analysis.js';
-export type { AnalysisItem, NormalizedAnalysis, Verdict } from './domain/analysis.js';
+export type { AgentSuggestion, AnalysisItem, NormalizedAnalysis, Verdict } from './domain/analysis.js';
 export {
   MERGEABLE_CONFIRMATION_MS,
   buildLarkSendArgs,

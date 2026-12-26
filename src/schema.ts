@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { configInputSchema, prRecordSchema } from './shared/contracts.js';
 
-/** Runtime/public aggregate shape. SQLite persists these entities as normalized rows (v3). */
+/** Runtime/public aggregate shape. SQLite persists these entities as normalized rows. */
 export const prSchema = prRecordSchema;
 export const stateSchema = z.looseObject({
   prs: z.array(prSchema).default([]),

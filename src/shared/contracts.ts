@@ -58,11 +58,22 @@ export const analysisItemSchema = z.looseObject({
 });
 export type AnalysisItem = z.infer<typeof analysisItemSchema>;
 
+export const agentSuggestionSchema = z.looseObject({
+  commentId: idSchema.optional(),
+  verdict: z.string().optional(),
+  reason: z.string().optional(),
+  suggestion: z.string().optional(),
+  resolved: z.boolean().optional(),
+  updatedAt: timestampSchema.optional()
+});
+export type AgentSuggestion = z.infer<typeof agentSuggestionSchema>;
+
 export const analysisSchema = z.looseObject({
   status: z.string().optional(),
   fingerprint: z.string().optional(),
   summary: z.string().optional(),
   items: z.array(analysisItemSchema).optional(),
+  suggestions: z.array(agentSuggestionSchema).optional(),
   sessionId: z.string().optional(),
   startedAt: timestampSchema.optional(),
   finishedAt: timestampSchema.optional(),

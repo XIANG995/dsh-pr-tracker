@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { stateSchema, type TrackerState } from '../schema.js';
 import {
+  AGENT_SUGGESTION_SPEC,
   ANALYSIS_ITEM_SPEC,
   ANALYSIS_SPEC,
   COMMENT_SPEC,
@@ -22,11 +23,12 @@ type Row = Record<string, unknown>;
 
 const PR_KNOWN = new Set([...Object.keys(PR_SPEC.fields), 'pipeline', 'comments', 'analysis', 'notify', 'fix']);
 const PIPELINE_KNOWN = new Set([...extraSet(PIPELINE_SPEC), 'runs']);
-const ANALYSIS_KNOWN = new Set([...extraSet(ANALYSIS_SPEC), 'items']);
+const ANALYSIS_KNOWN = new Set([...extraSet(ANALYSIS_SPEC), 'items', 'suggestions']);
 const FIX_KNOWN = extraSet(FIX_SPEC);
 const RUN_KNOWN = extraSet(RUN_SPEC);
 const COMMENT_KNOWN = extraSet(COMMENT_SPEC);
 const ITEM_KNOWN = extraSet(ANALYSIS_ITEM_SPEC);
+const SUGGESTION_KNOWN = extraSet(AGENT_SUGGESTION_SPEC);
 const NOTIFY_KNOWN = extraSet(NOTIFICATION_SPEC);
 
 function objectRows(source: unknown): Entity[] {
@@ -44,6 +46,8 @@ function tableName(table: string): string {
       return COMMENT_SPEC.name;
     case 'analysis_items':
       return ANALYSIS_ITEM_SPEC.name;
+    case 'agent_suggestions':
+      return AGENT_SUGGESTION_SPEC.name;
     case 'notifications':
       return NOTIFICATION_SPEC.name;
     default:
@@ -59,12 +63,13 @@ interface NormalizedRows {
   comments: Entity[];
   analysis: Entity[];
   items: Entity[];
+  suggestions: Entity[];
   notifications: Entity[];
 }
 
 /** Turn one validated aggregate snapshot into relational rows; this never serializes the aggregate. */
 function buildRows(state: TrackerState): NormalizedRows {
-  const rows: NormalizedRows = { prs: [], fixes: [], pipelines: [], runs: [], comments: [], analysis: [], items: [], notifications: [] };
+  const rows: NormalizedRows = { prs: [], fixes: [], pipelines: [], runs: [], comments: [], analysis: [], items: [], suggestions: [], notifications: [] };
   state.prs.forEach((input, position) => {
     const pr = asEntity(input) ?? {};
     const key = String(pr.key);
@@ -117,6 +122,14 @@ function buildRows(state: TrackerState): NormalizedRows {
       row.pr_key = key;
       row.ordinal = ordinal;
       rows.items.push(row);
+    });
+
+    objectRows(analysis?.suggestions).forEach(suggestion => {
+      const row = makeRow(suggestion, AGENT_SUGGESTION_SPEC, SUGGESTION_KNOWN);
+      row.pr_key = key;
+      // A comment id is the durable business key; empty ids cannot identify a suggestion.
+      if (row.commentId === null || row.commentId === '') return;
+      rows.suggestions.push(row);
     });
 
     const notify = asEntity(pr.notify);
@@ -203,6 +216,7 @@ export function writeNormalizedState(db: DatabaseSync, state: TrackerState): voi
   syncTable(db, COMMENT_SPEC, rows.comments);
   syncTable(db, ANALYSIS_SPEC, rows.analysis);
   syncTable(db, ANALYSIS_ITEM_SPEC, rows.items);
+  syncTable(db, AGENT_SUGGESTION_SPEC, rows.suggestions);
   syncTable(db, NOTIFICATION_SPEC, rows.notifications);
   syncMetaValue(db, 'authError', String(state.authError ?? ''));
   syncMetaValue(db, 'updatedAt', String(state.updatedAt ?? ''));
@@ -233,6 +247,7 @@ export function readNormalizedState(db: DatabaseSync): TrackerState {
     const runs = groupByPr(db, RUN_SPEC.name, 'pr_key, ordinal');
     const comments = groupByPr(db, COMMENT_SPEC.name, 'pr_key, ordinal');
     const items = groupByPr(db, ANALYSIS_ITEM_SPEC.name, 'pr_key, ordinal');
+    const suggestions = groupByPr(db, AGENT_SUGGESTION_SPEC.name, 'pr_key, commentId');
     const notifications = groupByPr(db, NOTIFICATION_SPEC.name, 'pr_key, ordinal');
 
     const prs = prRows.map(row => {
@@ -253,6 +268,7 @@ export function readNormalizedState(db: DatabaseSync): TrackerState {
       if (analysis) {
         pr.analysis = restoreRow(analysis, ANALYSIS_SPEC);
         if (row.hasAnalysisItems) (pr.analysis as Entity).items = (items.get(key) ?? []).map(item => restoreRow(item, ANALYSIS_ITEM_SPEC));
+        (pr.analysis as Entity).suggestions = (suggestions.get(key) ?? []).map(suggestion => restoreRow(suggestion, AGENT_SUGGESTION_SPEC));
       }
 
       if (row.hasNotify) {

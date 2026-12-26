@@ -29,3 +29,7 @@ test('a failed refresh is reported and the next refresh starts a fresh pass', ()
 test('analysis results are normalized against comments live at completion', () => {
   runScenario('analysis', /\[regressions-harness\] analysis result is reconciled with live comments/);
 });
+
+test('agent suggestions survive pulls, updates, storage and failures independently of current items', () => {
+  runScenario('suggestions', /\[regressions-harness\] suggestions survive pulls, updates, restart-ready storage and failures/);
+});

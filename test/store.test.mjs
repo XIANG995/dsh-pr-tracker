@@ -96,7 +96,17 @@ function sampleState() {
           worktreeDir: 'D:\\work\\.worktrees\\repo-pr261-analysis',
           sourceCommit: 'abc123',
           usedLatest: false,
-          items: [{ commentId: 'c1', verdict: 'needs-fix', reason: '确实未重命名', suggestion: '改名为 b' }]
+          items: [{ commentId: 'c1', verdict: 'needs-fix', reason: '确实未重命名', suggestion: '改名为 b' }],
+          suggestions: [
+            {
+              commentId: 'c1',
+              verdict: 'needs-fix',
+              reason: '确实未重命名',
+              suggestion: '改名为 b',
+              resolved: false,
+              updatedAt: '2026-12-17T09:32:00.000Z'
+            }
+          ]
         },
         notify: {
           pipeline: { fingerprint: 'p-fp', sentAt: '2026-12-17T09:33:00.000Z', messageId: 'om_1', chatId: 'oc_1', error: '', lastAttemptAt: '2026-12-17T09:33:00.000Z' },
@@ -117,6 +127,7 @@ test('SQLite store persists and restores full PR state', () => {
   assert.equal(store.count('pipeline_runs'), 2);
   assert.equal(store.count('comments'), 2);
   assert.equal(store.count('analysis_items'), 1);
+  assert.equal(store.count('agent_suggestions'), 1);
   assert.equal(store.count('notifications'), 2);
   const loaded = store.loadState();
   assert.equal(loaded.authError, '');
@@ -176,6 +187,66 @@ test('SQLite store distinguishes an explicit null from an omitted field', t => {
   assert.ok(Object.hasOwn(comments[0], 'line'));
   assert.ok(!Object.hasOwn(comments[1], 'line'));
   assert.ok(!Object.hasOwn(comments[1], 'suggestion'));
+});
+
+test('agent suggestions survive independently from analysis items and comments', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-pr-store-suggestions-'));
+  const dbPath = path.join(dir, 'pr-tracker.db');
+  let store = openStore(dbPath);
+  t.after(() => {
+    try {
+      store.close();
+    } catch {
+      /* already closed */
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const state = sampleState();
+  store.saveState(state);
+  const next = structuredClone(state);
+  next.prs[0].comments = [];
+  next.prs[0].analysis.status = 'error';
+  next.prs[0].analysis.items = [];
+  next.prs[0].analysis.suggestions[0].resolved = true;
+  next.prs[0].analysis.suggestions[0].reason = '保留完整依据\n第二行';
+  store.saveState(next);
+
+  assert.equal(store.count('comments'), 0);
+  assert.equal(store.count('analysis_items'), 0);
+  assert.equal(store.count('agent_suggestions'), 1);
+  store.close();
+
+  store = openStore(dbPath);
+  const loaded = store.loadState().prs[0].analysis;
+  assert.deepEqual(loaded.items, []);
+  assert.deepEqual(loaded.suggestions, next.prs[0].analysis.suggestions);
+  assert.equal(loaded.suggestions[0].resolved, true);
+  assert.equal(loaded.suggestions[0].reason, '保留完整依据\n第二行');
+});
+
+test('opening a database recreates a missing table without backfilling existing analysis rows', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-pr-store-missing-table-'));
+  const dbPath = path.join(dir, 'pr-tracker.db');
+  let store = openStore(dbPath);
+  t.after(() => {
+    try {
+      store.close();
+    } catch {
+      /* already closed */
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const state = sampleState();
+  store.saveState(state);
+  store.db.exec('DROP TABLE tracker_agent_suggestions;');
+  store.close();
+
+  store = openStore(dbPath);
+  assert.equal(store.count('agent_suggestions'), 0);
+  assert.equal(store.count('analysis_items'), 1);
+  assert.deepEqual(store.loadState().prs[0].analysis.suggestions, []);
 });
 
 test('saveState writes only changed rows and deletes only vanished children', t => {
