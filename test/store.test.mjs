@@ -248,3 +248,66 @@ test('a failed normalized save rolls back parent and child changes together', t 
   assert.throws(() => store.saveState({ prs: [{ title: 'no key' }], authError: '', updatedAt: '' }));
   assert.deepEqual(store.loadState(), before);
 });
+
+test('loadState reads every table from one WAL snapshot', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-pr-store-snapshot-'));
+  const dbPath = path.join(dir, 'pr-tracker.db');
+  const reader = openStore(dbPath);
+  const writer = openStore(dbPath);
+  t.after(() => {
+    reader.close();
+    writer.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const before = sampleState();
+  reader.saveState(before);
+  const after = structuredClone(before);
+  after.prs[0].title = 'written after the aggregate read started';
+  after.prs[0].comments = [];
+  after.prs[0].analysis.items = [];
+  after.prs[0].fix.sessionId = 'session-after';
+  after.prs[1] = {
+    ...structuredClone(before.prs[0]),
+    key: 'example/repo#262',
+    number: 262,
+    title: 'a PR that did not exist in the earlier snapshot'
+  };
+  after.updatedAt = '2026-12-17T11:00:00.000Z';
+
+  // Commit a complete newer state while the first table of loadState has
+  // already been read. Autocommit reads would stitch the before parent rows to
+  // the after child rows and metadata; one read transaction must not.
+  const prepare = reader.db.prepare.bind(reader.db);
+  let switched = false;
+  reader.db.prepare = sql => {
+    const statement = prepare(sql);
+    if (switched || sql !== 'SELECT * FROM tracker_prs ORDER BY position') return statement;
+    return new Proxy(statement, {
+      get(target, property) {
+        if (property !== 'all') {
+          const value = Reflect.get(target, property, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        }
+        return (...args) => {
+          const rows = target.all(...args);
+          if (!switched) {
+            switched = true;
+            writer.saveState(after);
+          }
+          return rows;
+        };
+      }
+    });
+  };
+
+  let snapshot;
+  try {
+    snapshot = reader.loadState();
+  } finally {
+    reader.db.prepare = prepare;
+  }
+  assert.equal(switched, true);
+  assert.deepEqual(snapshot, before);
+  assert.deepEqual(writer.loadState(), after);
+});

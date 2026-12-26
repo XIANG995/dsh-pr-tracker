@@ -1,0 +1,435 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { Readable } from 'node:stream';
+
+const scenario = process.argv[2];
+const temp = await fs.mkdtemp(path.join(os.tmpdir(), `dsh-pr-${scenario}-`));
+
+function request(handler, method, suffix, body) {
+  const req = Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]);
+  req.method = method;
+  req.url = `/pr-tracker/api${suffix}`;
+  return new Promise(resolve => {
+    const res = {
+      headersSent: false,
+      status: 0,
+      body: null,
+      writeHead(status) {
+        this.status = status;
+        this.headersSent = true;
+      },
+      end(chunk) {
+        const text = chunk ? String(chunk) : '';
+        try {
+          this.body = text ? JSON.parse(text) : null;
+        } catch {
+          this.body = text;
+        }
+        resolve(this);
+      }
+    };
+    Promise.resolve()
+      .then(() => handler(req, res))
+      .catch(error => {
+        res.status = res.status || 599;
+        res.body = { ok: false, thrown: String(error) };
+        resolve(res);
+      });
+  });
+}
+
+async function waitFor(check, label, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  throw new Error(`Timed out waiting for ${label}`);
+}
+
+function git(cwd, ...args) {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+
+async function createFakeGitcode(commentsFile) {
+  const bin = path.join(temp, 'bin');
+  await fs.mkdir(bin, { recursive: true });
+  const body = [
+    "const fs = require('node:fs');",
+    "if (process.argv.includes('comments')) {",
+    "  let payload = '[]';",
+    "  try { payload = fs.readFileSync(process.env.DSH_PR_TEST_COMMENTS || '', 'utf8').trim() || '[]'; } catch {}",
+    '  fs.writeSync(1, payload);',
+    '  process.exit(0);',
+    '}',
+    'process.exit(1);'
+  ].join('\n');
+  if (process.platform === 'win32') {
+    const executable = path.join(bin, 'gitcode.exe');
+    try {
+      await fs.link(process.execPath, executable);
+    } catch {
+      await fs.copyFile(process.execPath, executable);
+    }
+    // A copied node.exe treats the first argument, "pr", as its script. Drop a
+    // matching script in the repository so the spawned command prints fixture
+    // comments instead of trying to run the real GitCode CLI.
+    await fs.writeFile(path.join(temp, 'work', 'repo', 'pr'), body, 'utf8');
+  } else {
+    await fs.writeFile(path.join(bin, 'gitcode'), `#!/usr/bin/env node\n${body}\n`, { mode: 0o755 });
+  }
+  process.env.PATH = `${bin}${path.delimiter}${process.env.PATH || ''}`;
+  process.env.DSH_PR_TEST_COMMENTS = commentsFile;
+}
+
+async function setupRuntime(wait) {
+  const dataDir = path.join(temp, 'data');
+  const workDir = path.join(temp, 'work');
+  const repoPath = path.join(workDir, 'repo');
+  await fs.mkdir(repoPath, { recursive: true });
+  process.env.DSH_PR_TRACKER_DATA_DIR = dataDir;
+
+  git(repoPath, 'init');
+  git(repoPath, 'config', 'user.email', 'test@example.com');
+  git(repoPath, 'config', 'user.name', 'Tracker Test');
+  await fs.writeFile(path.join(repoPath, 'src.txt'), 'initial\n', 'utf8');
+  git(repoPath, 'add', 'src.txt');
+  git(repoPath, 'commit', '-m', 'initial');
+  git(repoPath, 'branch', '-M', 'feature');
+  const headSha = git(repoPath, 'rev-parse', 'HEAD');
+
+  const key = 'example/repo#1';
+  const c1 = { id: 'c1', author: 'atomgit-bot', body: 'P2 please fix this issue', type: 'discussion', resolved: false };
+  const c2 = { id: 'c2', author: 'atomgit-bot', body: 'P2 a newly posted issue to fix', type: 'discussion', resolved: false };
+  const commentsFile = path.join(temp, 'fake-comments.json');
+  await fs.writeFile(commentsFile, JSON.stringify([c1]), 'utf8');
+  const initial = {
+    key,
+    repo: 'example/repo',
+    repoName: 'repo',
+    number: 1,
+    title: 'runtime regression',
+    state: 'open',
+    author: 'tester',
+    branch: 'feature',
+    base: 'main',
+    headSha,
+    url: 'https://gitcode.com/example/repo/pull/1',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    repoPath,
+    cwd: repoPath,
+    comments: [c1]
+  };
+
+  const { apply } = await import('../dist/runtime.js');
+  const { openStore } = await import('../dist/store.js');
+  const { DB_FILE, CONFIG_FILE } = await import('../dist/locations.js');
+  await fs.mkdir(dataDir, { recursive: true });
+  await fs.writeFile(
+    CONFIG_FILE,
+    JSON.stringify({ localRepoRoot: workDir, installDependencies: 'never', pollIntervalSeconds: 3600, autoAnalysis: false }),
+    'utf8'
+  );
+  const seed = openStore(DB_FILE);
+  seed.saveState({ prs: [initial], authError: '', updatedAt: '2026-12-01T00:00:00.000Z' });
+  seed.close();
+
+  const cleanups = [];
+  let api;
+  const ctx = {
+    effect(fn) {
+      const dispose = fn();
+      if (typeof dispose === 'function') cleanups.push(dispose);
+    },
+    webServer: {
+      register({ handler }) {
+        api = handler;
+        return () => {};
+      }
+    },
+    timer: { interval: () => () => {}, timeout: () => () => {} },
+    on: () => () => {},
+    sessionController: {
+      list: async () => ({ items: [] }),
+      create: async () => ({ sessionId: 'session-1' }),
+      prompt: async () => {},
+      wait,
+      cancel: async () => {}
+    },
+    workspaceRegistry: {
+      list: () => [],
+      resolveByPath: async () => null,
+      create: async target => ({ id: 'workspace-1', path: target }),
+      archiveSession: async () => {}
+    },
+    tools: {},
+    agents: { get: () => null },
+    llm: { resolveCallConfig: async () => {} }
+  };
+  apply(ctx, {});
+  assert.ok(api, 'runtime did not register its API handler');
+  const shutdown = async () => {
+    for (const dispose of cleanups.splice(0).reverse()) {
+      try {
+        await dispose();
+      } catch {
+        /* keep tearing down the rest */
+      }
+    }
+    await waitFor(async () => (await request(api, 'GET', '/state')).status === 503, 'runtime disposal', 10000).catch(() => {});
+  };
+  return { key, c1, c2, commentsFile, api, shutdown };
+}
+
+async function runRefreshScenario() {
+  const runtime = await setupRuntime(async () => ({ reason: 'idle', output: { records: [] } }));
+  const { api, key } = runtime;
+  try {
+    const initial = await request(api, 'GET', '/state');
+    assert.equal(initial.status, 200, JSON.stringify(initial.body));
+    assert.equal(initial.body.state.prs[0].key, key);
+
+    const original = globalThis.structuredClone;
+    let inject = true;
+    globalThis.structuredClone = (value, options) => {
+      if (inject && value && typeof value === 'object' && !Array.isArray(value) && value.key === key && Array.isArray(value.comments)) {
+        inject = false;
+        throw new Error('injected PR snapshot failure');
+      }
+      return original(value, options);
+    };
+    try {
+      const failed = await request(api, 'POST', '/refresh', {});
+      assert.equal(inject, false, 'the injected snapshot failure was never reached');
+      assert.equal(failed.status, 500, JSON.stringify(failed.body));
+      assert.match(failed.body.error, /injected PR snapshot failure/);
+
+      // The failed cycle must release its slot, so an immediate explicit retry
+      // runs a fresh pass instead of joining the already-failed promise.
+      const recovered = await request(api, 'POST', '/refresh', {});
+      assert.equal(recovered.status, 200, JSON.stringify(recovered.body));
+      assert.equal(recovered.body.ok, true);
+    } finally {
+      globalThis.structuredClone = original;
+    }
+    console.log('[regressions-harness] refresh failure is reported and the next refresh recovers');
+  } finally {
+    await runtime.shutdown();
+  }
+}
+
+async function runAnalysisScenario() {
+  let waitStarted;
+  const started = new Promise(resolve => (waitStarted = resolve));
+  let release;
+  const gate = new Promise(resolve => (release = resolve));
+  let waitCalls = 0;
+  const runtime = await setupRuntime(async () => {
+    waitCalls += 1;
+    waitStarted();
+    await gate;
+    const raw = {
+      summary: 'one reviewed comment',
+      items: [{ commentId: 'c1', verdict: 'needs-fix', reason: 'reviewed before the pull', suggestion: '' }]
+    };
+    return {
+      reason: 'idle',
+      output: {
+        records: [{ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: JSON.stringify(raw) }] } } }]
+      }
+    };
+  });
+  await createFakeGitcode(runtime.commentsFile);
+  const { api, key, c1, c2, commentsFile } = runtime;
+  const detailUrl = `/pr?key=${encodeURIComponent(key)}`;
+  try {
+    const initial = await request(api, 'GET', detailUrl);
+    assert.equal(initial.status, 200, JSON.stringify(initial.body));
+    assert.deepEqual(initial.body.pr.comments.map(comment => comment.id), [c1.id]);
+
+    const startedRequest = await request(api, 'POST', '/analyze', { key });
+    assert.equal(startedRequest.status, 200, JSON.stringify(startedRequest.body));
+    await Promise.race([
+      started,
+      new Promise((_, reject) => {
+        const timer = setTimeout(() => reject(new Error('analysis did not reach session wait')), 8000);
+        timer.unref();
+      })
+    ]);
+
+    // The model evaluated c1, but while it is still working a pull replaces the
+    // live review comments with c2. c1's verdict must not survive the commit.
+    await fs.writeFile(commentsFile, JSON.stringify([c2]), 'utf8');
+    const pulled = await request(api, 'POST', '/pull', { key });
+    assert.equal(pulled.status, 200, JSON.stringify(pulled.body));
+    assert.equal(pulled.body.ok, true);
+    assert.deepEqual(pulled.body.pr.comments.map(comment => comment.id), [c2.id]);
+    release();
+
+    await waitFor(
+      async () => {
+        const current = await request(api, 'GET', detailUrl);
+        return current.status === 200 && ['done', 'error'].includes(current.body.pr.analysis.status);
+      },
+      'analysis completion',
+      8000
+    );
+    const completed = await request(api, 'GET', detailUrl);
+    assert.equal(completed.status, 200, JSON.stringify(completed.body));
+    const pr = completed.body.pr;
+    assert.equal(pr.analysis.status, 'done', pr.analysis.error || JSON.stringify(pr.analysis));
+    assert.deepEqual(pr.comments.map(comment => comment.id), [c2.id]);
+    assert.deepEqual(
+      pr.analysis.items.map(item => [item.commentId, item.verdict]),
+      [[c2.id, 'uncertain']]
+    );
+    assert.ok(waitCalls >= 1);
+    console.log('[regressions-harness] analysis result is reconciled with live comments');
+  } finally {
+    release();
+    await runtime.shutdown();
+  }
+}
+
+async function runFixScenario() {
+  const { createRequestHandler } = await import('../dist/server/routes.js');
+  const { SerialQueue } = await import('../dist/shared/serial-queue.js');
+  const { KeyedLock } = await import('../dist/shared/keyed-lock.js');
+  const { normalizeFix } = await import('../dist/config.js');
+  const key = 'example/repo#1';
+  const pr = {
+    key,
+    number: 1,
+    repo: 'example/repo',
+    title: 'fix timing',
+    branch: 'feature',
+    repoPath: path.join(temp, 'repo'),
+    cwd: path.join(temp, 'repo'),
+    analysis: { status: 'idle' },
+    fix: {},
+    comments: [{ id: 'c1', isAi: true, isReview: true, decision: 'needs-fix', resolved: false }]
+  };
+  const currentConfig = { installDependencies: 'never' };
+  const stateQueue = new SerialQueue();
+  const configQueue = new SerialQueue();
+  const resourceQueue = new SerialQueue();
+  const prLocks = new KeyedLock();
+  const analysisJobs = new Map();
+  const installs = [];
+  const prompts = [];
+  const touches = [];
+  let prepareStarted;
+  const started = new Promise(resolve => (prepareStarted = resolve));
+  let releasePrepare;
+  const gate = new Promise(resolve => (releasePrepare = resolve));
+  const ensureFix = target => {
+    if (!target.fix) target.fix = normalizeFix(undefined);
+    return target.fix;
+  };
+  const handler = createRequestHandler({
+    apiPath: '/pr-tracker/api',
+    dataDir: path.join(temp, 'data'),
+    configFile: path.join(temp, 'config.json'),
+    currentConfig,
+    stateQueue,
+    configQueue,
+    prLocks,
+    resourceQueue,
+    analysisJobs,
+    notifications: {},
+    ensureLoaded: async () => {},
+    snapshotState: () => ({ prs: [pr], authError: '', updatedAt: '' }),
+    publicConfig: () => ({ ...currentConfig }),
+    applyRuntimeConfig: () => {},
+    validateConfigInput: async body => body,
+    normalizeRuntimeConfig: raw => raw,
+    isConfigured: () => true,
+    pollOnce: async () => {},
+    viewState: async () => ({ found: true, pr, state: { prs: [pr], authError: '', updatedAt: '' } }),
+    readPrSnapshot: async () => structuredClone(pr),
+    ensurePrLocalPath: async snapshot => snapshot.repoPath,
+    findLivePr: target => (target === key ? pr : undefined),
+    touch: async () => {
+      touches.push(Date.now());
+    },
+    detailPr: target => target,
+    resolveRepoPath: async () => pr.repoPath,
+    refreshPrLocked: async () => ({ live: true, ok: true }),
+    pullCommentsLocked: async () => ({ live: true, ok: true }),
+    syncPrKey: async () => ({ live: true, ok: true }),
+    refreshAll: async () => {},
+    createPrRecord: () => pr,
+    ensureNotify: target => (target.notify ||= {}),
+    ensureAnalysis: target => (target.analysis ||= { status: 'idle' }),
+    ensureFix,
+    prKeys: () => [key],
+    insertPrIfAbsent: async () => null,
+    rollbackPendingPr: async () => null,
+    removePrForDeletion: async () => null,
+    maybeStartAnalysis: () => {},
+    invalidateNotifyAttempts: () => {},
+    reviewNotificationFingerprint: () => '',
+    normalizeFix,
+    parsePrRef: () => null,
+    deleteLocalResources: async () => ({ ok: true }),
+    cleanupFixWorktree: async () => ({ ok: true }),
+    cleanupAnalysisWorktree: async () => {},
+    ensureWorkspaceForRepo: async () => ({ id: 'workspace-1', path: path.join(temp, 'work') }),
+    prepareFixWorktree: async () => {
+      prepareStarted();
+      await gate;
+      return { dir: path.join(temp, 'work', '.worktrees', 'repo-pr1-fix'), branch: 'pr-fix-repo-1', commit: 'abc123' };
+    },
+    installWorktreeDependencies: async dir => {
+      installs.push(dir);
+      return { command: 'npm ci' };
+    },
+    buildFixPrompt: options => {
+      prompts.push(options);
+      return 'fix the selected comments';
+    },
+    startFixSession: async () => ({ ok: true, sessionId: 'session-1' }),
+    cancelSession: async () => {}
+  });
+
+  try {
+    const pending = request(handler, 'POST', '/fix', { key });
+    await Promise.race([
+      started,
+      new Promise((_, reject) => {
+        const timer = setTimeout(() => reject(new Error('prepareFixWorktree was not reached')), 5000);
+        timer.unref();
+      })
+    ]);
+    // This is the same live config object the /config route updates. The
+    // switch happens after /fix has started preparing, while it is awaiting
+    // worktree preparation.
+    currentConfig.installDependencies = 'before-fix';
+    releasePrepare();
+    const response = await pending;
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    assert.equal(response.body.ok, true);
+    assert.equal(pr.fix.installMode, 'before-fix');
+    assert.deepEqual(installs, [path.join(temp, 'work', '.worktrees', 'repo-pr1-fix')]);
+    assert.equal(prompts.length, 1);
+    assert.equal(prompts[0].installDependencies, 'before-fix');
+    assert.equal(ensureFix(pr).installCommand, 'npm ci');
+    assert.equal(pr.fix.sessionId, 'session-1');
+    assert.ok(touches.length > 0);
+    console.log('[regressions-harness] fix uses the live install policy');
+  } finally {
+    releasePrepare();
+  }
+}
+
+try {
+  if (scenario === 'fix') await runFixScenario();
+  else if (scenario === 'refresh') await runRefreshScenario();
+  else if (scenario === 'analysis') await runAnalysisScenario();
+  else throw new Error(`Unknown scenario: ${scenario}`);
+} finally {
+  await fs.rm(temp, { recursive: true, force: true });
+}

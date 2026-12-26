@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { apiResponseSchema, configInputSchema, snapshotSchema } from '../dist/shared/contracts.js';
+import { apiResponseSchema, commentSchema, configInputSchema, snapshotSchema } from '../dist/shared/contracts.js';
 import { detailPr, summarizePr } from '../dist/presenters.js';
 
 const raw = {
@@ -40,4 +40,11 @@ test('config write input is validated by the shared schema', () => {
   assert.equal(parsed.pollIntervalSeconds, 60);
   assert.equal(configInputSchema.safeParse({ pollWindowStart: '09:00', pollWindowEnd: '09:00' }).success, false);
   assert.equal(configInputSchema.safeParse({ pollIntervalSeconds: 5 }).success, false);
+});
+
+test('comment contract accepts every line shape persisted by the store', () => {
+  for (const line of [3, '3', 'L42', null, undefined]) {
+    const parsed = commentSchema.parse({ id: 'c1', line });
+    assert.equal(parsed.line, line);
+  }
 });

@@ -389,8 +389,7 @@ export function createRequestHandler(deps: RequestHandlerDependencies): (req: an
           if (!repoPath) return { status: 400, payload: { ok: false, error: '该 PR 未找到本地代码目录，请检查列表页“配置”中的本地仓库根目录和目录模板' } };
           if (ensureAnalysis(local).status === 'running' || analysisJobs.has(key))
             return { status: 409, payload: { ok: false, error: '该 PR 的分析正在进行，请等待分析完成后修复' } };
-          const installMode = currentConfig.installDependencies;
-          let workspace: { id: string; path: string }, fixInfo: any;
+          let workspace: { id: string; path: string }, fixInfo: any, installMode = '';
           try {
             // Preparation + metadata publish are ordered against sweep/cleanup
             // on the resource queue. Only this PR's work is blocked by prLocks.
@@ -398,6 +397,10 @@ export function createRequestHandler(deps: RequestHandlerDependencies): (req: an
               const ws = await ensureWorkspaceForRepo(local, repoPath);
               local.workspaceDir = ws.path;
               const info = await prepareFixWorktree(local, repoPath, ws.path);
+              // Choose the policy for this fix only once the worktree is ready.
+              // Metadata, installation and the prompt must agree even if the
+              // global setting changes while preparation is in flight.
+              installMode = currentConfig.installDependencies;
               const previousFix = normalizeFix(local.fix);
               const nextFix = normalizeFix({
                 ...previousFix,

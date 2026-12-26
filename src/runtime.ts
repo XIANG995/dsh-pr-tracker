@@ -722,8 +722,10 @@ export function apply(ctx: any, config: any): void {
         if (lastText) throw new Error(`Agent 未返回有效 JSON：${lastText.slice(0, 300)}`);
         throw new Error(lastReason === 'timeout' || !lastReason ? '分析超时，未收到有效结果' : 'Agent 未返回有效分析结果');
       }
-      const normalized = normalizeAnalysis(raw, initial.comments);
       await commit(async pr => {
+        // The agent ran against a snapshot, but the result must be reconciled
+        // with the comments that still exist when it commits.
+        const normalized = normalizeAnalysis(raw, pr.comments);
         const analysis = ensureAnalysis(pr);
         Object.assign(analysis, { summary: normalized.summary, items: normalized.items, status: 'done', finishedAt: new Date().toISOString(), error: '' });
         syncAnalysisDecisions(pr.comments, normalized.items);
@@ -860,6 +862,8 @@ export function apply(ctx: any, config: any): void {
     refreshPendingForce ||= force;
     if (!refreshCycle) {
       refreshCycle = (async () => {
+        let failed = false;
+        let firstError: unknown;
         try {
           while (refreshPending && !disposed) {
             const effectiveForce = refreshPendingForce;
@@ -868,12 +872,19 @@ export function apply(ctx: any, config: any): void {
             try {
               if (!disposed) await refreshAllLocked(effectiveForce);
             } catch (error) {
-              if (!disposed) console.warn('[dsh-pr-tracker] refresh failed:', messageOf(error));
+              if (!disposed) {
+                console.warn('[dsh-pr-tracker] refresh failed:', messageOf(error));
+                if (!failed) {
+                  failed = true;
+                  firstError = error;
+                }
+              }
             }
           }
         } finally {
           refreshCycle = null;
         }
+        if (failed) throw firstError;
       })();
     }
     return refreshCycle;

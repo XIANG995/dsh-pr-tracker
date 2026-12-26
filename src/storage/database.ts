@@ -221,45 +221,60 @@ function groupByPr(db: DatabaseSync, table: string, order: string): Map<string, 
 
 /** Reassemble the runtime's public aggregate shape from normalized rows. */
 export function readNormalizedState(db: DatabaseSync): TrackerState {
-  const prRows = db.prepare('SELECT * FROM tracker_prs ORDER BY position').all() as Row[];
-  const fixes = new Map((db.prepare('SELECT * FROM tracker_fixes').all() as Row[]).map(row => [String(row.pr_key), row]));
-  const pipelines = new Map((db.prepare('SELECT * FROM tracker_pipelines').all() as Row[]).map(row => [String(row.pr_key), row]));
-  const analyses = new Map((db.prepare('SELECT * FROM tracker_analysis').all() as Row[]).map(row => [String(row.pr_key), row]));
-  const runs = groupByPr(db, RUN_SPEC.name, 'pr_key, ordinal');
-  const comments = groupByPr(db, COMMENT_SPEC.name, 'pr_key, ordinal');
-  const items = groupByPr(db, ANALYSIS_ITEM_SPEC.name, 'pr_key, ordinal');
-  const notifications = groupByPr(db, NOTIFICATION_SPEC.name, 'pr_key, ordinal');
+  // All SELECTs must observe the same WAL snapshot. In autocommit mode each
+  // statement gets its own read transaction, so a concurrent save could make
+  // the reconstructed aggregate mix two states.
+  db.exec('BEGIN');
+  try {
+    const prRows = db.prepare('SELECT * FROM tracker_prs ORDER BY position').all() as Row[];
+    const fixes = new Map((db.prepare('SELECT * FROM tracker_fixes').all() as Row[]).map(row => [String(row.pr_key), row]));
+    const pipelines = new Map((db.prepare('SELECT * FROM tracker_pipelines').all() as Row[]).map(row => [String(row.pr_key), row]));
+    const analyses = new Map((db.prepare('SELECT * FROM tracker_analysis').all() as Row[]).map(row => [String(row.pr_key), row]));
+    const runs = groupByPr(db, RUN_SPEC.name, 'pr_key, ordinal');
+    const comments = groupByPr(db, COMMENT_SPEC.name, 'pr_key, ordinal');
+    const items = groupByPr(db, ANALYSIS_ITEM_SPEC.name, 'pr_key, ordinal');
+    const notifications = groupByPr(db, NOTIFICATION_SPEC.name, 'pr_key, ordinal');
 
-  const prs = prRows.map(row => {
-    const key = String(row.key);
-    const pr = restoreRow(row, PR_SPEC);
+    const prs = prRows.map(row => {
+      const key = String(row.key);
+      const pr = restoreRow(row, PR_SPEC);
 
-    const fix = fixes.get(key);
-    if (fix) pr.fix = restoreRow(fix, FIX_SPEC);
+      const fix = fixes.get(key);
+      if (fix) pr.fix = restoreRow(fix, FIX_SPEC);
 
-    const pipeline = pipelines.get(key);
-    if (pipeline) {
-      pr.pipeline = restoreRow(pipeline, PIPELINE_SPEC);
-      if (row.hasPipelineRuns) (pr.pipeline as Entity).runs = (runs.get(key) ?? []).map(run => restoreRow(run, RUN_SPEC));
+      const pipeline = pipelines.get(key);
+      if (pipeline) {
+        pr.pipeline = restoreRow(pipeline, PIPELINE_SPEC);
+        if (row.hasPipelineRuns) (pr.pipeline as Entity).runs = (runs.get(key) ?? []).map(run => restoreRow(run, RUN_SPEC));
+      }
+      if (row.hasComments) pr.comments = (comments.get(key) ?? []).map(comment => restoreRow(comment, COMMENT_SPEC));
+
+      const analysis = analyses.get(key);
+      if (analysis) {
+        pr.analysis = restoreRow(analysis, ANALYSIS_SPEC);
+        if (row.hasAnalysisItems) (pr.analysis as Entity).items = (items.get(key) ?? []).map(item => restoreRow(item, ANALYSIS_ITEM_SPEC));
+      }
+
+      if (row.hasNotify) {
+        const notify: Entity = {};
+        for (const notification of notifications.get(key) ?? []) notify[String(notification.kind)] = restoreRow(notification, NOTIFICATION_SPEC);
+        pr.notify = notify;
+      }
+      return pr;
+    });
+
+    const meta = new Map((db.prepare('SELECT key, value FROM tracker_meta').all() as Row[]).map(row => [String(row.key), String(row.value)]));
+    const state = stateSchema.parse({ prs, authError: meta.get('authError') ?? '', updatedAt: meta.get('updatedAt') ?? '' });
+    db.exec('COMMIT');
+    return state;
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      /* the original error wins */
     }
-    if (row.hasComments) pr.comments = (comments.get(key) ?? []).map(comment => restoreRow(comment, COMMENT_SPEC));
-
-    const analysis = analyses.get(key);
-    if (analysis) {
-      pr.analysis = restoreRow(analysis, ANALYSIS_SPEC);
-      if (row.hasAnalysisItems) (pr.analysis as Entity).items = (items.get(key) ?? []).map(item => restoreRow(item, ANALYSIS_ITEM_SPEC));
-    }
-
-    if (row.hasNotify) {
-      const notify: Entity = {};
-      for (const notification of notifications.get(key) ?? []) notify[String(notification.kind)] = restoreRow(notification, NOTIFICATION_SPEC);
-      pr.notify = notify;
-    }
-    return pr;
-  });
-
-  const meta = new Map((db.prepare('SELECT key, value FROM tracker_meta').all() as Row[]).map(row => [String(row.key), String(row.value)]));
-  return stateSchema.parse({ prs, authError: meta.get('authError') ?? '', updatedAt: meta.get('updatedAt') ?? '' });
+    throw error;
+  }
 }
 
 export function countNormalizedRows(db: DatabaseSync, table: string): number {

@@ -15,7 +15,9 @@ export const commentSchema = z.looseObject({
   author: z.string().optional(),
   body: z.string().optional(),
   path: z.string().optional(),
-  line: z.number().nullable().optional(),
+  // Review locations are display text from GitCode: numeric lines, ranges and
+  // diff-side prefixes such as "L42" are all valid.
+  line: z.union([z.number(), z.string()]).nullable().optional(),
   createdAt: timestampSchema.optional(),
   url: z.string().optional(),
   type: z.string().optional(),
