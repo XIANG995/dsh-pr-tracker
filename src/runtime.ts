@@ -76,7 +76,7 @@ const templateListField = z.preprocess(value => {
   const list = Array.isArray(value) ? value : typeof value === 'string' ? value.split(/\r?\n/) : [];
   return list.map(item => String(item ?? '').trim()).filter(Boolean);
 }, z.array(z.string()));
-export const inject = ['webServer', 'timer', 'sessionController', 'workspaceRegistry', 'tools', 'agents', 'llm'];
+export const inject = ['webServer', 'std:timer', 'sessionController', 'workspaceRegistry', 'tools', 'agents', 'llm'];
 export function apply(ctx: any, config: any): void {
   const baseConfig = normalizeRuntimeConfig(config);
   const currentConfig = { ...baseConfig, localPathTemplates: [...baseConfig.localPathTemplates] };
@@ -1515,7 +1515,7 @@ export function apply(ctx: any, config: any): void {
   ctx.effect(() => {
     restartPollTimer = () => {
       disposePollTimer();
-      pollTimerDispose = ctx.timer.interval(() => {
+      pollTimerDispose = ctx.interval(() => {
         void pollOnce();
       }, currentConfig.pollIntervalSeconds * 1000);
     };
@@ -1526,7 +1526,7 @@ export function apply(ctx: any, config: any): void {
     };
   }, 'dsh-pr-tracker: poll interval');
   ctx.effect(() => {
-    const dispose = ctx.timer.timeout(() => {
+    const dispose = ctx.timeout(() => {
       void pollOnce();
     }, 2500);
     return () => {

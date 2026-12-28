@@ -124,7 +124,9 @@ async function setupRuntime(wait) {
     comments: [c1]
   };
 
-  const { apply } = await import('../dist/runtime.js');
+  const { apply, inject } = await import('../dist/runtime.js');
+  assert.ok(inject.includes('std:timer'), 'runtime must request the host timer service');
+  assert.ok(!inject.includes('timer'), 'runtime must not wait for the removed timer service name');
   const { openStore } = await import('../dist/store.js');
   const { DB_FILE, CONFIG_FILE } = await import('../dist/locations.js');
   await fs.mkdir(dataDir, { recursive: true });
@@ -150,7 +152,8 @@ async function setupRuntime(wait) {
         return () => {};
       }
     },
-    timer: { interval: () => () => {}, timeout: () => () => {} },
+    interval: () => () => {},
+    timeout: () => () => {},
     on: () => () => {},
     sessionController: {
       list: async () => ({ items: [] }),
