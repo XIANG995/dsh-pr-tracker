@@ -27,17 +27,9 @@ export type AnalysisRunChange = {
   summary?: string;
   error?: string;
 };
-export type AnalysisRunFinish = {
-  runId: string;
+export type AnalysisRunFinish = AnalysisRunChange & {
   status: Exclude<AnalysisRunStatus, 'running'>;
   finishedAt: string;
-  fingerprint?: string;
-  headSha?: string;
-  sourceCommit?: string;
-  sessionId?: string;
-  model?: string;
-  summary?: string;
-  error?: string;
   items?: AnalysisRunItem[];
 };
 export type AnalysisRunTransaction = {
@@ -56,8 +48,10 @@ function startAnalysisRun(db: DatabaseSync, run: AnalysisRunStart): void {
   ).run(run.runId, run.prKey, run.trigger, run.startedAt, run.fingerprint, run.headSha, JSON.stringify(run.comments));
 }
 
-function changeAnalysisRun(db: DatabaseSync, change: AnalysisRunChange): void {
-  const fields: Array<[string, string | undefined]> = [
+type RunField = [string, string | undefined];
+
+function changeFields(change: AnalysisRunChange): RunField[] {
+  return [
     ['fingerprint', change.fingerprint],
     ['head_sha', change.headSha],
     ['source_commit', change.sourceCommit],
@@ -66,33 +60,25 @@ function changeAnalysisRun(db: DatabaseSync, change: AnalysisRunChange): void {
     ['summary', change.summary],
     ['error', change.error]
   ];
-  const present = fields.filter(([, value]) => value !== undefined);
+}
+
+function updateAnalysisRun(db: DatabaseSync, runId: string, fields: RunField[], required = ''): void {
+  const present = fields.filter(([name, value]) => name === required || value !== undefined);
   if (present.length === 0) return;
   db.prepare(`UPDATE tracker_analysis_runs SET ${present.map(([name]) => `${name} = ?`).join(', ')} WHERE run_id = ?`).run(
     ...present.map(([, value]) => value ?? ''),
-    change.runId
+    runId
   );
 }
 
 function finishAnalysisRun(db: DatabaseSync, finish: AnalysisRunFinish): void {
   const existing = db.prepare('SELECT 1 AS present FROM tracker_analysis_runs WHERE run_id = ?').get(finish.runId);
   if (!existing) return;
-  const fields: Array<[string, string | undefined]> = [
+  updateAnalysisRun(db, finish.runId, [
     ['status', finish.status],
     ['finished_at', finish.finishedAt],
-    ['fingerprint', finish.fingerprint],
-    ['head_sha', finish.headSha],
-    ['source_commit', finish.sourceCommit],
-    ['session_id', finish.sessionId],
-    ['model', finish.model],
-    ['summary', finish.summary],
-    ['error', finish.error]
-  ];
-  const present = fields.filter(([name, value]) => name === 'status' || value !== undefined);
-  db.prepare(`UPDATE tracker_analysis_runs SET ${present.map(([name]) => `${name} = ?`).join(', ')} WHERE run_id = ?`).run(
-    ...present.map(([, value]) => value ?? ''),
-    finish.runId
-  );
+    ...changeFields(finish)
+  ], 'status');
   if (finish.items !== undefined) {
     db.prepare('DELETE FROM tracker_analysis_run_items WHERE run_id = ?').run(finish.runId);
     const insert = db.prepare(
@@ -107,7 +93,7 @@ function finishAnalysisRun(db: DatabaseSync, finish: AnalysisRunFinish): void {
 
 export function applyAnalysisRunTransaction(db: DatabaseSync, transaction: AnalysisRunTransaction): void {
   if (transaction.start) startAnalysisRun(db, transaction.start);
-  if (transaction.change) changeAnalysisRun(db, transaction.change);
+  if (transaction.change) updateAnalysisRun(db, transaction.change.runId, changeFields(transaction.change));
   if (transaction.finish) finishAnalysisRun(db, transaction.finish);
 }
 

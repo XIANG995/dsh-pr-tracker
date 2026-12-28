@@ -36,24 +36,15 @@ function objectRows(source: unknown): Entity[] {
   return source.map(item => asEntity(item) ?? {});
 }
 
-function tableName(table: string): string {
-  switch (table) {
-    case 'prs':
-      return PR_SPEC.name;
-    case 'pipeline_runs':
-      return RUN_SPEC.name;
-    case 'comments':
-      return COMMENT_SPEC.name;
-    case 'analysis_items':
-      return ANALYSIS_ITEM_SPEC.name;
-    case 'agent_suggestions':
-      return AGENT_SUGGESTION_SPEC.name;
-    case 'notifications':
-      return NOTIFICATION_SPEC.name;
-    default:
-      return '';
-  }
-}
+const TABLE_NAMES: Readonly<Record<string, string | undefined>> = {
+  prs: PR_SPEC.name,
+  pipeline_runs: RUN_SPEC.name,
+  comments: COMMENT_SPEC.name,
+  analysis_items: ANALYSIS_ITEM_SPEC.name,
+  agent_suggestions: AGENT_SUGGESTION_SPEC.name,
+  notifications: NOTIFICATION_SPEC.name
+};
+const tableName = (table: string): string => TABLE_NAMES[table] ?? '';
 
 interface NormalizedRows {
   prs: Entity[];
@@ -65,6 +56,17 @@ interface NormalizedRows {
   items: Entity[];
   suggestions: Entity[];
   notifications: Entity[];
+}
+
+function appendRows(rows: Entity[], source: unknown, spec: TableSpec, known: ReadonlySet<string>, prKey: string, single = false): void {
+  const entity = single ? asEntity(source) : null;
+  const entities = single ? (entity ? [entity] : []) : objectRows(source);
+  entities.forEach((item, ordinal) => {
+    const row = makeRow(item, spec, known);
+    row.pr_key = prKey;
+    if (!single) row.ordinal = ordinal;
+    rows.push(row);
+  });
 }
 
 /** Turn one validated aggregate snapshot into relational rows; this never serializes the aggregate. */
@@ -82,47 +84,19 @@ function buildRows(state: TrackerState): NormalizedRows {
     prRow.hasNotify = asEntity(pr.notify) !== null ? 1 : 0;
     rows.prs.push(prRow);
 
-    const fix = asEntity(pr.fix);
-    if (fix) {
-      const row = makeRow(fix, FIX_SPEC, FIX_KNOWN);
-      row.pr_key = key;
-      rows.fixes.push(row);
-    }
+    appendRows(rows.fixes, pr.fix, FIX_SPEC, FIX_KNOWN, key, true);
 
     const pipeline = asEntity(pr.pipeline);
-    if (pipeline) {
-      const row = makeRow(pipeline, PIPELINE_SPEC, PIPELINE_KNOWN);
-      row.pr_key = key;
-      rows.pipelines.push(row);
-    }
+    appendRows(rows.pipelines, pipeline, PIPELINE_SPEC, PIPELINE_KNOWN, key, true);
 
-    objectRows(pipeline?.runs).forEach((run, ordinal) => {
-      const row = makeRow(run, RUN_SPEC, RUN_KNOWN);
-      row.pr_key = key;
-      row.ordinal = ordinal;
-      rows.runs.push(row);
-    });
+    appendRows(rows.runs, pipeline?.runs, RUN_SPEC, RUN_KNOWN, key);
 
-    objectRows(pr.comments).forEach((comment, ordinal) => {
-      const row = makeRow(comment, COMMENT_SPEC, COMMENT_KNOWN);
-      row.pr_key = key;
-      row.ordinal = ordinal;
-      rows.comments.push(row);
-    });
+    appendRows(rows.comments, pr.comments, COMMENT_SPEC, COMMENT_KNOWN, key);
 
     const analysis = asEntity(pr.analysis);
-    if (analysis) {
-      const row = makeRow(analysis, ANALYSIS_SPEC, ANALYSIS_KNOWN);
-      row.pr_key = key;
-      rows.analysis.push(row);
-    }
+    appendRows(rows.analysis, analysis, ANALYSIS_SPEC, ANALYSIS_KNOWN, key, true);
 
-    objectRows(analysis?.items).forEach((item, ordinal) => {
-      const row = makeRow(item, ANALYSIS_ITEM_SPEC, ITEM_KNOWN);
-      row.pr_key = key;
-      row.ordinal = ordinal;
-      rows.items.push(row);
-    });
+    appendRows(rows.items, analysis?.items, ANALYSIS_ITEM_SPEC, ITEM_KNOWN, key);
 
     objectRows(analysis?.suggestions).forEach(suggestion => {
       const row = makeRow(suggestion, AGENT_SUGGESTION_SPEC, SUGGESTION_KNOWN);

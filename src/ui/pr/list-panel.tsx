@@ -1,11 +1,9 @@
-import React, { useEffect, useState } from 'react';
-import { useForm } from 'react-hook-form';
-import { zodResolver } from '@hookform/resolvers/zod';
-import { z } from 'zod';
+import React, { useEffect, useState, type FormEvent } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { EMPTY_SNAPSHOT, errorMessage, formatTime, type ModelCatalog, type Snapshot, type Translate } from '../api.js';
 import { fallbackT } from '../messages.js';
 import { ConfigModal } from '../config.js';
+import { ActionButton } from '../components.js';
 import { PrDetailView } from './detail-panel.js';
 import { copyLinkWithNotice, sortPrsByTime } from './helpers.js';
 import { useActionRunner, useTrackerMutations, useTrackerStateQuery } from './hooks.js';
@@ -19,6 +17,7 @@ export function TrackerPanel({ t = fallbackT, openSession, loadModelCatalog }: {
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [input, setInput] = useState('');
   const [configOpen, setConfigOpen] = useState(false);
   const runAction = useActionRunner(setBusy, setError, setNotice);
   const stateQuery = useTrackerStateQuery(t);
@@ -27,30 +26,26 @@ export function TrackerPanel({ t = fallbackT, openSession, loadModelCatalog }: {
     if (stateQuery.error) setError(errorMessage(stateQuery.error));
   }, [stateQuery.error]);
   const { addMutation, refreshMutation, deleteMutation } = useTrackerMutations();
-  const addForm = useForm<{ input: string }>({
-    resolver: zodResolver(z.object({ input: z.string().trim().min(1) })),
-    defaultValues: { input: '' }
-  });
   const configured = snapshot.configured !== false;
   const loading = stateQuery.isPending || (stateQuery.isFetching && snapshot.prs.length === 0);
-  const add = addForm.handleSubmit(
-    async ({ input }) => {
-      if (busy === 'add') return;
-      await runAction(
-        'add',
-        () => addMutation.mutateAsync(input.trim()),
-        async data => {
-          if (!data.ok) return;
-          addForm.reset({ input: '' });
-          setNotice(data.existing ? t('msg.exists') : t('msg.added'));
-          if (data.warning) setError(data.warning);
-          await stateQuery.refetch();
-        },
-        t('error.add')
-      );
-    },
-    () => setError(t('error.addEmpty'))
-  );
+  const add = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const value = input.trim();
+    if (!value) return setError(t('error.addEmpty'));
+    if (busy === 'add') return;
+    await runAction(
+      'add',
+      () => addMutation.mutateAsync(value),
+      async data => {
+        if (!data.ok) return;
+        setInput('');
+        setNotice(data.existing ? t('msg.exists') : t('msg.added'));
+        if (data.warning) setError(data.warning);
+        await stateQuery.refetch();
+      },
+      t('error.add')
+    );
+  };
   const openDetail = (key: string) => {
     setSelectedKey(key);
     setError('');
@@ -129,23 +124,16 @@ export function TrackerPanel({ t = fallbackT, openSession, loadModelCatalog }: {
               <button type="button" className="btn" onClick={openConfig}>
                 {t('config')}
               </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={busy === 'refresh' || !configured}
-                onClick={() => {
-                  void refresh();
-                }}
-              >
-                {busy === 'refresh' ? t('refreshing') : t('refresh')}
-              </button>
+              <ActionButton className="btn" busy={busy === 'refresh'} busyChildren={t('refreshing')} disabled={busy === 'refresh' || !configured} onClick={() => void refresh()}>
+                {t('refresh')}
+              </ActionButton>
             </div>
           </div>
           <form className="addForm" onSubmit={add}>
-            <input type="text" className="input" placeholder={t('addPlaceholder')} aria-label={t('addPr')} disabled={!configured} {...addForm.register('input')} />
-            <button type="submit" className="btn" disabled={busy === 'add' || !configured}>
-              {busy === 'add' ? t('adding') : t('addPr')}
-            </button>
+            <input type="text" className="input" value={input} onChange={event => setInput(event.target.value)} placeholder={t('addPlaceholder')} aria-label={t('addPr')} disabled={!configured} />
+            <ActionButton type="submit" className="btn" busy={busy === 'add'} busyChildren={t('adding')} disabled={busy === 'add' || !configured}>
+              {t('addPr')}
+            </ActionButton>
           </form>
           <TrackerMessages t={t} snapshot={snapshot} error={error} notice={notice} onOpenConfig={openConfig} onDismiss={() => setError('')} />
           <PrList t={t} prs={prs} loading={loading} busy={busy} openDetail={openDetail} copyLink={copyLink} deletePr={deletePr} />

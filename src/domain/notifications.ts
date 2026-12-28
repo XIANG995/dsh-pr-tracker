@@ -63,10 +63,15 @@ function cardLink(label: unknown, url: unknown): string {
     safeUrl = cardUrl(url);
   return safeUrl ? `[${text.replaceAll('[', '').replaceAll(']', '')}](${safeUrl})` : text;
 }
-function cardFooter(pr: unknown, elements: Obj[]): Obj[] {
+function feishuCard(pr: unknown, title: string, template: string, lines: string[]): Obj {
+  const elements: Obj[] = [{ tag: 'div', text: { tag: 'lark_md', content: lines.join('\n') } }];
   const url = cardUrl(prop(pr, 'url'));
   if (url) elements.push({ tag: 'action', actions: [{ tag: 'button', text: { tag: 'plain_text', content: '打开 PR' }, type: 'primary', url }] });
-  return elements;
+  return {
+    config: { wide_screen_mode: true },
+    header: { title: { tag: 'plain_text', content: `PR #${prop(pr, 'number') ?? ''} ${title}` }, template },
+    elements
+  };
 }
 function cardBaseLines(pr: unknown): string[] {
   const number = prop(pr, 'number') ?? '',
@@ -84,8 +89,7 @@ export function buildPipelineFeishuCard(pr: unknown, options: { maxItems?: unkno
   const maxItems = clampCardLimit(options.maxItems),
     runs = arrOf(prop(prop(pr, 'pipeline'), 'runs')),
     failed = runs.filter(run => run && prop(run, 'status') === 'failed');
-  const number = prop(pr, 'number') ?? '',
-    lines = cardBaseLines(pr);
+  const lines = cardBaseLines(pr);
   lines.push('', `**流水线状态：** 失败（共 ${runs.length} 个任务，失败 ${failed.length} 个）`);
   if (failed.length > 0) {
     lines.push('', '**失败的任务：**');
@@ -94,18 +98,13 @@ export function buildPipelineFeishuCard(pr: unknown, options: { maxItems?: unkno
       .forEach((run, index) => lines.push(`${index + 1}. ${cardLink(`#${prop(run, 'runNumber') || prop(run, 'id') || index + 1} ${prop(run, 'name') || '流水线'}`, prop(run, 'url'))}`));
     if (failed.length > maxItems) lines.push(`还有 ${failed.length - maxItems} 个失败任务，请打开 PR 查看。`);
   } else lines.push('', '未返回具体任务信息，请打开 PR 查看。');
-  return {
-    config: { wide_screen_mode: true },
-    header: { title: { tag: 'plain_text', content: `PR #${number} 流水线失败` }, template: 'red' },
-    elements: cardFooter(pr, [{ tag: 'div', text: { tag: 'lark_md', content: lines.join('\n') } }])
-  };
+  return feishuCard(pr, '流水线失败', 'red', lines);
 }
 export function buildReviewFeishuCard(pr: unknown, options: { maxItems?: unknown } = {}): Obj {
   const maxItems = clampCardLimit(options.maxItems),
     comments = needsFixComments(pr),
     analysis = rec(prop(pr, 'analysis'));
   const byId = new Map(arrOf(analysis.items).map(item => [String(prop(item, 'commentId') ?? ''), item] as const)),
-    number = prop(pr, 'number') ?? '',
     lines = cardBaseLines(pr);
   if (analysis.summary) lines.push('', `**总体结论：** ${cardText(analysis.summary, 400)}`);
   lines.push('', `**需修改的检视意见（${comments.length} 条）：**`);
@@ -118,23 +117,14 @@ export function buildReviewFeishuCard(pr: unknown, options: { maxItems?: unknown
     if (suggestion) lines.push(`   建议：${suggestion}`);
   });
   if (comments.length > maxItems) lines.push('', `还有 ${comments.length - maxItems} 条需修改意见，请打开 PR 查看。`);
-  return {
-    config: { wide_screen_mode: true },
-    header: { title: { tag: 'plain_text', content: `PR #${number} 检视意见：${comments.length} 条需修改` }, template: 'orange' },
-    elements: cardFooter(pr, [{ tag: 'div', text: { tag: 'lark_md', content: lines.join('\n') } }])
-  };
+  return feishuCard(pr, `检视意见：${comments.length} 条需修改`, 'orange', lines);
 }
 export function buildMergeableFeishuCard(pr: unknown): Obj {
-  const number = prop(pr, 'number') ?? '',
-    headSha = cardText(prop(pr, 'headSha'), 40),
+  const headSha = cardText(prop(pr, 'headSha'), 40),
     lines = cardBaseLines(pr);
   lines.push('', '**GitCode 平台：** 无合并冲突', '**流水线：** 成功', '**检视意见：** 全部已解决');
   if (headSha) lines.push(`**提交：** ${headSha}`);
-  return {
-    config: { wide_screen_mode: true },
-    header: { title: { tag: 'plain_text', content: `PR #${number} 满足可合入条件` }, template: 'green' },
-    elements: cardFooter(pr, [{ tag: 'div', text: { tag: 'lark_md', content: lines.join('\n') } }])
-  };
+  return feishuCard(pr, '满足可合入条件', 'green', lines);
 }
 
 export function extractFeishuUserId(value: unknown): string {

@@ -16,12 +16,9 @@ export interface PrCreate extends PrRef {
   branch: string;
   base: string;
 }
-export interface OwnedOpenPr extends PrRef {
-  title: string;
+export interface OwnedOpenPr extends PrCreate {
   state: string;
   author: string;
-  branch: string;
-  base: string;
   headSha: string;
   createdAt: string;
 }
@@ -30,6 +27,11 @@ const PR_URL_RE = /https?:\/\/gitcode\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)
 const PR_CREATE_SEGMENT_RE = /^(?:&\s*)?(?:[A-Za-z_$][\w$]*\s*=\s*)?["']?(?:gitcode|gc)(?:\.exe)?["']?\s+pr\s+create\b/i;
 const GITCODE_REMOTE_RE = /^(?:https?:\/\/gitcode\.com\/|git@gitcode\.com:)([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i;
 const PATH_TEMPLATE_PLACEHOLDER_RE = /\{(baseDir|owner|repoName|repo)\}/g;
+
+function makePrRef(owner: string, repoName: string, number: number): PrRef {
+  const repo = `${owner}/${repoName}`;
+  return { key: `${repo}#${number}`, repo, owner, repoName, number, url: `https://gitcode.com/${repo}/pull/${number}` };
+}
 
 export function mergeDiscoveryRepos(knownRepos: unknown, remoteSets: unknown): string[] {
   const repos = new Map<string, string>();
@@ -58,8 +60,7 @@ export function parsePrRef(input: unknown): PrRef | null {
   const [, owner, repoName, num] = match;
   const number = Number(num);
   if (!Number.isSafeInteger(number) || number <= 0) return null;
-  const repo = `${owner}/${repoName}`;
-  return { key: `${repo}#${number}`, repo, owner, repoName, number, url: `https://gitcode.com/${repo}/pull/${number}` };
+  return makePrRef(owner, repoName, number);
 }
 
 export function normalizePathTemplates(raw: unknown): string[] {
@@ -71,13 +72,8 @@ export function expandPathTemplate(template: unknown, vars: unknown = {}): strin
   const source = rec(vars),
     owner = str(source.owner),
     repoName = str(source.repoName);
-  return str(template).replace(PATH_TEMPLATE_PLACEHOLDER_RE, (match, key: string) => {
-    if (key === 'baseDir') return str(source.baseDir);
-    if (key === 'owner') return owner;
-    if (key === 'repoName') return repoName;
-    if (key === 'repo') return owner ? `${owner}/${repoName}` : repoName;
-    return match;
-  });
+  const replacements: Record<string, string> = { baseDir: str(source.baseDir), owner, repoName, repo: owner ? `${owner}/${repoName}` : repoName };
+  return str(template).replace(PATH_TEMPLATE_PLACEHOLDER_RE, (match, key: string) => replacements[key] ?? match);
 }
 export function validatePathTemplate(template: unknown): { valid: boolean; error: string } {
   const text = str(template).trim();
@@ -111,12 +107,7 @@ function outputTitle(output: string): string {
 function prCreate(command: string, owner: string, repoName: string, number: number, authoritativeTitle = ''): PrCreate {
   const title = readFlag(command, '--title') ?? '';
   return {
-    key: `${owner}/${repoName}#${number}`,
-    repo: `${owner}/${repoName}`,
-    owner,
-    repoName,
-    number,
-    url: `https://gitcode.com/${owner}/${repoName}/pull/${number}`,
+    ...makePrRef(owner, repoName, number),
     title: authoritativeTitle || (/^\$[A-Za-z_]\w*$/.test(title) ? '' : title),
     branch: stripHeadOwner(readFlag(command, '--head') ?? ''),
     base: readFlag(command, '--base') ?? ''
@@ -171,11 +162,7 @@ export function extractOwnedOpenPrs(outputText: unknown, repo: unknown, login: u
       createdAt = String(field(raw, ['created_at', 'createdAt', 'createdTime', 'created_time']) ?? '');
     if (normalized.state !== 'open' || normalized.author.toLowerCase() !== expectedLogin) continue;
     found.push({
-      key,
-      repo: `${owner}/${repoName}`,
-      owner,
-      repoName,
-      number,
+      ...makePrRef(owner, repoName, number),
       title: normalized.title,
       state: normalized.state,
       author: normalized.author,

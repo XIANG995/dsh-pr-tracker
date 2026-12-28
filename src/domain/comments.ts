@@ -45,6 +45,12 @@ const FIX_MARKERS = [
   'rollbackFor',
   'exposeProxy'
 ];
+const AI_IDENTITY_FLAGS = ['is_ai', 'isBot', 'bot'];
+const camelAndSnake = (prefix: string, name: string): string[] => [
+  `${prefix}${name}`,
+  `${prefix}${name.replace(/[A-Z]/g, char => `_${char.toLowerCase()}`)}`
+];
+const slashPath = (value: unknown): string => String(value || '').replace(/\\/g, '/');
 function parseSeverity(body: unknown): string {
   const text = String(body ?? '');
   const levels: Array<[string, RegExp]> = [
@@ -106,12 +112,7 @@ export function isAiComment(raw: unknown, comment: unknown): boolean {
       raw.bot,
       raw.isBot,
       raw.is_bot,
-      prop(raw.author, 'is_ai'),
-      prop(raw.author, 'isBot'),
-      prop(raw.author, 'bot'),
-      prop(raw.user, 'is_ai'),
-      prop(raw.user, 'isBot'),
-      prop(raw.user, 'bot')
+      ...[raw.author, raw.user].flatMap(identity => AI_IDENTITY_FLAGS.map(key => prop(identity, key)))
     ].some(value => value === true || value === 'true' || value === 1)
   )
     return true;
@@ -123,25 +124,23 @@ const normalizedBody = (body: unknown): string =>
     .replace(/\r\n?/g, '\n')
     .trim();
 function isNoIssueBody(body: string): boolean {
-  const text = normalizedBody(body);
-  if (!text) return false;
+  if (!body) return false;
   const hasClear =
-    /✅\s*未发现(?:任何|明显|潜在|需要?修复的)?(?:问题|缺陷|风险)/.test(text) ||
-    /(?:^|\n)\s*#{0,6}\s*未发现(?:任何|明显|潜在|需要?修复的)?(?:问题|缺陷|风险)\s*$/m.test(text) ||
-    /(?:^|\n)\s*#{0,6}\s*(?:没有|无)(?:发现)?(?:任何|明显)?(?:问题|缺陷|风险)\s*$/m.test(text) ||
-    /\bno\s+(?:issues?|problems?|findings?|bugs?)\s+(?:found|detected|identified)\b/i.test(text) ||
-    /(?:^|\n)\s*LGTM\s*$/i.test(text) ||
-    /\bLooks good to me\b/i.test(text);
+    /✅\s*未发现(?:任何|明显|潜在|需要?修复的)?(?:问题|缺陷|风险)/.test(body) ||
+    /(?:^|\n)\s*#{0,6}\s*未发现(?:任何|明显|潜在|需要?修复的)?(?:问题|缺陷|风险)\s*$/m.test(body) ||
+    /(?:^|\n)\s*#{0,6}\s*(?:没有|无)(?:发现)?(?:任何|明显)?(?:问题|缺陷|风险)\s*$/m.test(body) ||
+    /\bno\s+(?:issues?|problems?|findings?|bugs?)\s+(?:found|detected|identified)\b/i.test(body) ||
+    /(?:^|\n)\s*LGTM\s*$/i.test(body) ||
+    /\bLooks good to me\b/i.test(body);
   // 同一评论里还有明确缺陷或建议时，不按“未发现问题”处理。
-  return hasClear && !/(🔴|🟡|🟢|🔵|🟠|High Priority|Medium Priority|Low Priority|\bP[0-3]\b|建议|修复|改为|缺陷)/.test(text);
+  return hasClear && !/(🔴|🟡|🟢|🔵|🟠|High Priority|Medium Priority|Low Priority|\bP[0-3]\b|建议|修复|改为|缺陷)/.test(body);
 }
 function isMetaAiComment(body: string): boolean {
-  const text = normalizedBody(body);
-  if (!text) return true;
-  if (/(?:^|\n)\s*(?:>\s*)*(?:#{1,6}\s*)?变更摘要(?:\s|$)/m.test(text)) return true;
-  if (/(?:^|\n)\s*(?:>\s*)*(?:#{1,6}\s*)?代码审查(?:\s|$)/m.test(text) && /(?:审查结论|发现汇总|共报告|审查通过|Review Guide)/.test(text)) return true;
-  if (/(?:^|\n)\s*(?:>\s*)*(?:#{1,6}\s*)?Review Guide\b/im.test(text)) return true;
-  return /^\s*\/\s*(?:lgtm|approve|merge)\s*$/i.test(text);
+  if (!body) return true;
+  if (/(?:^|\n)\s*(?:>\s*)*(?:#{1,6}\s*)?变更摘要(?:\s|$)/m.test(body)) return true;
+  if (/(?:^|\n)\s*(?:>\s*)*(?:#{1,6}\s*)?代码审查(?:\s|$)/m.test(body) && /(?:审查结论|发现汇总|共报告|审查通过|Review Guide)/.test(body)) return true;
+  if (/(?:^|\n)\s*(?:>\s*)*(?:#{1,6}\s*)?Review Guide\b/im.test(body)) return true;
+  return /^\s*\/\s*(?:lgtm|approve|merge)\s*$/i.test(body);
 }
 // 真正的检视意见：AI 账号发出且不是摘要、审查汇总、Review Guide、/lgtm 或“未发现问题”。
 export function isReviewComment(comment: unknown): boolean {
@@ -161,8 +160,9 @@ export function isAiReviewPending(comments: unknown): boolean {
 export function isActionable(comment: unknown): boolean {
   if (prop(comment, 'resolved') === true || String(prop(comment, 'type') ?? '') !== 'diff_comment') return false;
   const body = String(prop(comment, 'body') ?? '').trim(),
+    normalized = normalizedBody(body),
     line = prop(comment, 'line');
-  if (!body || isNoIssueBody(body) || isMetaAiComment(body)) return false;
+  if (!normalized || isNoIssueBody(normalized) || isMetaAiComment(normalized)) return false;
   if (!prop(comment, 'path') || !hasValue(line)) return false;
   return !isDiscussionOnly(body, prop(comment, 'severity') ?? parseSeverity(body), prop(comment, 'suggestion') ?? parseSuggestion(body));
 }
@@ -176,20 +176,16 @@ export function normalizeComment(raw: unknown, repo: unknown, number: unknown, i
     body = typeof bodyRaw === 'string' ? bodyRaw : bodyRaw ? JSON.stringify(bodyRaw) : '';
   const pathRaw = deepFirst(obj, [
     'path',
-    'filePath',
-    'file_path',
-    'newPath',
-    'new_path',
+    ...camelAndSnake('', 'filePath'),
+    ...camelAndSnake('', 'newPath'),
     'file',
     'diff_file',
     'diff_path',
     'diff_file_path',
-    'position.newPath',
-    'position.new_path',
+    ...camelAndSnake('position.', 'newPath'),
     'position.file',
     'position.path',
-    'position.oldPath',
-    'position.old_path',
+    ...camelAndSnake('position.', 'oldPath'),
     'diff_position.file',
     'diff_position.path',
     'diff_position.new_path',
@@ -198,15 +194,11 @@ export function normalizeComment(raw: unknown, repo: unknown, number: unknown, i
   const path = pathRaw ? String(pathRaw) : parsePathFromReply(obj) || parseFileFromBody(body);
   const lineRaw = deepFirst(obj, [
     'line',
-    'newLine',
-    'new_line',
-    'lineNumber',
-    'line_number',
-    'position.newLine',
-    'position.new_line',
+    ...camelAndSnake('', 'newLine'),
+    ...camelAndSnake('', 'lineNumber'),
+    ...camelAndSnake('position.', 'newLine'),
     'position.line',
-    'position.lineNumber',
-    'position.line_number',
+    ...camelAndSnake('position.', 'lineNumber'),
     'position.position',
     'diff_position.start_new_line',
     'diff_position.end_new_line',
@@ -253,11 +245,11 @@ function normalizeChangedFile(item: unknown): ChangedFile | null {
     oldPath = field(item, ['old_path', 'oldPath']),
     patch = item.patch;
   const diff = (typeof patch === 'string' ? patch : isObject(patch) ? (field(patch, ['diff', 'patch', 'content']) ?? '') : '') || field(item, ['diff', 'patch', 'content']) || '';
-  const path = pathRaw ? String(pathRaw).replace(/\\/g, '/') : '';
+  const path = slashPath(pathRaw);
   if (!path) return null;
   return {
     path,
-    oldPath: oldPath ? String(oldPath).replace(/\\/g, '/') : '',
+    oldPath: slashPath(oldPath),
     diff: String(diff),
     sha: String(field(item, ['sha', 'head_sha', 'commit_sha']) ?? ''),
     blobUrl: String(field(item, ['blob_url', 'blobUrl', 'html_url', 'web_url']) ?? '')
@@ -278,9 +270,7 @@ const fileContainsLine = (file: ChangedFile, line: number): boolean => diffLineR
 function pickFileForComment(comment: unknown, files: ChangedFile[]): ChangedFile | null {
   const line = Number(prop(comment, 'line')),
     hasLine = Number.isFinite(line),
-    lowerPath = String(prop(comment, 'path') || '')
-      .replace(/\\/g, '/')
-      .toLowerCase();
+    lowerPath = slashPath(prop(comment, 'path')).toLowerCase();
   const matchesLine = (file: ChangedFile): boolean => !hasLine || fileContainsLine(file, line);
   const choose = (matches: ChangedFile[]): ChangedFile | null => matches.find(matchesLine) || matches[0] || null;
   if (lowerPath) {
@@ -323,7 +313,7 @@ export function attachFileLinks(comments: unknown, files: unknown, options: Atta
     const line = Number(comment.line),
       hasLine = Number.isFinite(line),
       sha = fallbackSha || (file && file.sha) || '',
-      pathText = String(comment.path || (file && file.path) || '').replace(/\\/g, '/');
+      pathText = slashPath(comment.path || (file && file.path));
     if (repo && prNumber && pathText && (file || pathText.includes('/'))) {
       const encoded = encodeURIComponent(encodeURIComponent(pathText));
       comment.fileUrl = `https://gitcode.com/${repo}/pull/${prNumber}/diffs?file=${encoded}&version=1&expired=false`;

@@ -40,9 +40,7 @@ export interface NotificationDependencies {
   warn?: (message: string, detail?: unknown) => void;
 }
 
-type NotifyDecision =
-  | { action: 'send'; kind: NotificationKind; card: unknown; fingerprint: string; attempt: number; record: Pr }
-  | null;
+type NotifyDecision = { kind: NotificationKind; card: unknown; fingerprint: string; attempt: number; record: Pr } | null;
 
 export class NotificationService {
   private readonly attempts = new NotificationAttempts();
@@ -60,6 +58,24 @@ export class NotificationService {
 
   private timestamp(): string {
     return new Date(this.nowMs()).toISOString();
+  }
+
+  private warn(message: string, detail?: unknown): void {
+    if (this.deps.warn) this.deps.warn(message, detail);
+    else console.warn(message, detail);
+  }
+
+  private async decide(key: string, kind: NotificationKind, record: Pr, fingerprint: string, card?: unknown, target = this.deps.ensureNotify(record)[kind]): Promise<NotifyDecision> {
+    if (card === undefined) {
+      if (target.fingerprint === fingerprint && !target.error) return null;
+      Object.assign(target, { fingerprint, error: '' });
+    } else {
+      if (target.fingerprint === fingerprint) return null;
+      if (target.error && withinRetryWindow(target.lastAttemptAt, this.nowMs())) return null;
+      target.lastAttemptAt = this.timestamp();
+    }
+    await this.deps.touch();
+    return card === undefined ? null : { kind, card, fingerprint, attempt: this.attempts.issue(key, kind), record };
   }
 
   /** Snapshot for the shutdown drain: queued evaluations and admitted sends. */
@@ -93,8 +109,7 @@ export class NotificationService {
   // transaction; evaluation always re-reads the committed live record.
   private schedule(key: string, kind: NotificationKind): Promise<void> {
     if (this.deps.isDisposed()) return Promise.resolve();
-    const warn = this.deps.warn || ((message: string, detail?: unknown) => console.warn(message, detail));
-    const task = this.evaluate(key, kind).catch(error => warn(`[dsh-pr-tracker] ${kind} notification failed:`, messageOf(error)));
+    const task = this.evaluate(key, kind).catch(error => this.warn(`[dsh-pr-tracker] ${kind} notification failed:`, messageOf(error)));
     this.tasks.add(task);
     void task.finally(() => this.tasks.delete(task));
     return task;
@@ -112,48 +127,22 @@ export class NotificationService {
         const pr = d.findLivePr(key);
         if (!pr) return null;
         const { feishu } = d;
-        if (kind === 'pipeline') {
-          if (!feishu.enabled || !feishu.notifyPipeline || pr.state !== 'open') return null;
-          const failed = (pr.pipeline?.status || pr.pipelineHint || 'none') === 'failed';
-          const notify = d.ensureNotify(pr).pipeline;
-          if (!failed) {
-            if (notify.fingerprint !== '' || notify.error) {
-              notify.fingerprint = '';
-              notify.error = '';
-              await d.touch();
-            }
-            return null;
+        if (kind !== 'mergeable') {
+          if (!feishu.enabled || !(kind === 'pipeline' ? feishu.notifyPipeline : feishu.notifyReview) || pr.state !== 'open') return null;
+          let fingerprint: string, actionable: boolean;
+          if (kind === 'pipeline') {
+            fingerprint = pipelineNotificationFingerprint(pr);
+            actionable = (pr.pipeline?.status || pr.pipelineHint || 'none') === 'failed';
+          } else {
+            if (isAiReviewPending(pr.comments || [])) return null;
+            const analysis = d.ensureAnalysis(pr);
+            if (d.autoAnalysisEnabled() && !isAnalysisCurrent(analysis, pr.comments || [])) return null;
+            fingerprint = reviewNotificationFingerprint(pr);
+            actionable = needsFixComments(pr).length > 0;
           }
-          const fingerprint = pipelineNotificationFingerprint(pr);
-          if (notify.fingerprint === fingerprint) return null;
-          if (notify.error && withinRetryWindow(notify.lastAttemptAt, this.nowMs())) return null;
-          notify.lastAttemptAt = this.timestamp();
-          await d.touch();
-          const attempt = this.attempts.issue(key, kind);
-          return { action: 'send', kind, fingerprint, card: buildPipelineFeishuCard(pr, { maxItems: feishu.maxItems }), attempt, record: pr };
-        }
-        if (kind === 'review') {
-          if (!feishu.enabled || !feishu.notifyReview || pr.state !== 'open') return null;
-          if (isAiReviewPending(pr.comments || [])) return null;
-          const analysis = d.ensureAnalysis(pr);
-          if (d.autoAnalysisEnabled() && !isAnalysisCurrent(analysis, pr.comments || [])) return null;
-          const fingerprint = reviewNotificationFingerprint(pr),
-            actionable = needsFixComments(pr).length > 0,
-            notify = d.ensureNotify(pr).review;
-          if (!actionable) {
-            if (notify.fingerprint !== fingerprint || notify.error) {
-              notify.fingerprint = fingerprint;
-              notify.error = '';
-              await d.touch();
-            }
-            return null;
-          }
-          if (notify.fingerprint === fingerprint) return null;
-          if (notify.error && withinRetryWindow(notify.lastAttemptAt, this.nowMs())) return null;
-          notify.lastAttemptAt = this.timestamp();
-          await d.touch();
-          const attempt = this.attempts.issue(key, kind);
-          return { action: 'send', kind, fingerprint, card: buildReviewFeishuCard(pr, { maxItems: feishu.maxItems }), attempt, record: pr };
+          if (!actionable) return this.decide(key, kind, pr, kind === 'pipeline' ? '' : fingerprint);
+          const card = kind === 'pipeline' ? buildPipelineFeishuCard(pr, { maxItems: feishu.maxItems }) : buildReviewFeishuCard(pr, { maxItems: feishu.maxItems });
+          return this.decide(key, kind, pr, fingerprint, card);
         }
         if (!feishu.enabled || !feishu.notifyMergeable || !isPrMergeable(pr)) {
           this.resetReady(pr);
@@ -168,13 +157,9 @@ export class NotificationService {
         const next = confirmMergeableReady(this.mergeableReady.get(key), String(pr.headSha || ''), this.nowMs());
         this.mergeableReady.set(key, next.confirmation);
         if (!next.ready) return null;
-        if (notify.error && withinRetryWindow(notify.lastAttemptAt, this.nowMs())) return null;
-        notify.lastAttemptAt = this.timestamp();
-        await d.touch();
-        const attempt = this.attempts.issue(key, kind);
-        return { action: 'send', kind, fingerprint, card: buildMergeableFeishuCard(pr), attempt, record: pr };
+        return this.decide(key, kind, pr, fingerprint, buildMergeableFeishuCard(pr), notify);
       });
-      if (decision?.action === 'send' && !d.isDisposed()) await this.send(key, decision.kind, decision.card, decision.fingerprint, decision.attempt, decision.record);
+      if (decision && !d.isDisposed()) await this.send(key, decision.kind, decision.card, decision.fingerprint, decision.attempt, decision.record);
     });
   }
 
@@ -189,7 +174,7 @@ export class NotificationService {
     let job!: Promise<void>;
     job = (async () => {
       const outcome = await d.lark.sendCard(card, this.prefix[kind], fingerprint);
-      if (!outcome.ok) (d.warn || ((message: string, detail?: unknown) => console.warn(message, detail)))(`[dsh-pr-tracker] feishu ${kind} notify failed:`, outcome.error);
+      if (!outcome.ok) this.warn(`[dsh-pr-tracker] feishu ${kind} notify failed:`, outcome.error);
       try {
         // The PR may have been removed or refreshed while the CLI was in flight.
         // Only the still-live record is updated, never an object captured at send time.
@@ -201,18 +186,14 @@ export class NotificationService {
           if (!current || current !== record) return;
           const target = d.ensureNotify(current)[kind];
           if (outcome.ok) {
-            target.fingerprint = fingerprint;
-            target.sentAt = this.timestamp();
-            target.messageId = outcome.messageId;
-            target.chatId = outcome.chatId;
-            target.error = '';
+            Object.assign(target, { fingerprint, sentAt: this.timestamp(), messageId: outcome.messageId, chatId: outcome.chatId, error: '' });
           } else {
             target.error = outcome.error;
           }
           await d.touch();
         });
       } catch (error) {
-        if (!d.isDisposed()) (d.warn || ((message: string, detail?: unknown) => console.warn(message, detail)))(`[dsh-pr-tracker] feishu ${kind} commit failed:`, messageOf(error));
+        if (!d.isDisposed()) this.warn(`[dsh-pr-tracker] feishu ${kind} commit failed:`, messageOf(error));
       } finally {
         if (this.jobs.get(jobKey) === job) this.jobs.delete(jobKey);
       }

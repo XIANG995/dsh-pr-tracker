@@ -1,6 +1,6 @@
 import React from 'react';
 import { formatTime, type Comment, type Translate } from '../api.js';
-import { Badge, CommentLocation, Markdown } from '../components.js';
+import { ActionButton, Badge, CommentLocation, Markdown } from '../components.js';
 
 export function ReviewsSection({
   t,
@@ -40,7 +40,7 @@ export function ReviewsSection({
               {comment.resolved ? (
                 <Badge tone="resolved">{t('resolved')}</Badge>
               ) : comment.isAi ? (
-                <Badge tone={comment.decision === 'needs-fix' ? 'needs' : 'neutral'}>{t(`decision.${comment.decision === 'needs-fix' ? 'needs-fix' : 'ignored'}`)}</Badge>
+                <Badge tone={comment.decision === 'needs-fix' ? 'needs' : 'neutral'}>{t(comment.decision === 'needs-fix' ? 'needsFix' : 'decision.ignored')}</Badge>
               ) : null}
               {comment.isNew ? <Badge tone="new">{t('newComments')}</Badge> : null}
               <span className="meta">{comment.author || '—'}</span>
@@ -55,26 +55,11 @@ export function ReviewsSection({
             ) : null}
             {comment.isAi && comment.isReview && !comment.resolved ? (
               <div className="cardActions">
-                <button
-                  type="button"
-                  className={comment.decision === 'needs-fix' ? 'smallBtn smallBtnActive' : 'smallBtn'}
-                  disabled={Boolean(busy) || !configured}
-                  onClick={() => {
-                    void decide(comment.id, 'needs-fix');
-                  }}
-                >
-                  {t('markNeedsFix')}
-                </button>
-                <button
-                  type="button"
-                  className={comment.decision === 'ignored' ? 'smallBtn smallBtnActive' : 'smallBtn'}
-                  disabled={Boolean(busy) || !configured}
-                  onClick={() => {
-                    void decide(comment.id, 'ignored');
-                  }}
-                >
-                  {t('markIgnored')}
-                </button>
+                {(['needs-fix', 'ignored'] as const).map(decision => (
+                  <ActionButton key={decision} className={comment.decision === decision ? 'smallBtn smallBtnActive' : 'smallBtn'} disabled={Boolean(busy) || !configured} onClick={() => decide(comment.id, decision)}>
+                    {t(decision === 'needs-fix' ? 'needsFix' : 'markIgnored')}
+                  </ActionButton>
+                ))}
               </div>
             ) : null}
           </div>

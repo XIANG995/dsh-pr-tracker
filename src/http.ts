@@ -17,12 +17,9 @@ export function readBody(req: any): Promise<any> {
       chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
     });
     req.on('end', () => {
-      if (chunks.length === 0) {
-        resolve({});
-        return;
-      }
       try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        const body = Buffer.concat(chunks).toString('utf8');
+        resolve(body ? JSON.parse(body) : {});
       } catch {
         reject(new Error('请求体不是有效 JSON'));
       }

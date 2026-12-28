@@ -1,8 +1,8 @@
-import { createElement, type ComponentType, type ReactNode } from 'react';
+import { createElement, type ReactNode } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { GitPullRequest, type LucideProps } from 'lucide-react';
 import { uiMessages } from './ui/messages';
-import { TrackerPanel } from './ui/views';
+import { TrackerPanel } from './ui/pr/list-panel';
 import type { ModelCatalog, Translate } from './ui/api';
 import styles from './ui/styles.css?inline';
 
@@ -40,12 +40,6 @@ function TrackerIcon({ size = 16, strokeWidth = 1.8, ...props }: LucideProps) {
   return createElement(GitPullRequest, { ...props, size, strokeWidth });
 }
 
-function withQueryClient(queryClient: QueryClient): ComponentType<MainPanelProps> {
-  return function MainPanel(props: MainPanelProps): ReactNode {
-    return createElement(QueryClientProvider, { client: queryClient }, createElement(TrackerPanel, props));
-  };
-}
-
 export function apply(ctx: DshContext) {
   ctx.effect(() => {
     const style = document.createElement('style');
@@ -61,6 +55,7 @@ export function apply(ctx: DshContext) {
 
   const t = ctx.locale.bind(NS);
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false }, mutations: { retry: false } } });
+  const MainPanel = (props: MainPanelProps): ReactNode => createElement(QueryClientProvider, { client: queryClient }, createElement(TrackerPanel, props));
 
   ctx.effect(
     () =>
@@ -71,7 +66,7 @@ export function apply(ctx: DshContext) {
             id: 'pr-tracker',
             order: 30,
             locale: NS,
-            label: () => t('panel')
+            label: () => t('title')
           },
           TrackerIcon
         )
@@ -99,7 +94,7 @@ export function apply(ctx: DshContext) {
               }
             })
           },
-          withQueryClient(queryClient)
+          MainPanel
         )
       ),
     'dsh-pr-tracker: main panel'

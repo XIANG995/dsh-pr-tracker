@@ -11,8 +11,10 @@ import type { KeyedLock } from '../shared/keyed-lock.js';
 import { readBody } from '../http.js';
 import { messageOf } from '../shared/util.js';
 import type { Pr } from '../types.js';
-import type { NotificationService } from '../application/notification-service.js';
 import type { AnalysisRunTransaction } from '../storage/analysis-history.js';
+import { reviewNotificationFingerprint } from '../domain/notifications.js';
+import { parsePrRef } from '../domain/pr-ref.js';
+import { buildFixPrompt as domainBuildFixPrompt } from '../domain/prompts.js';
 
 type SyncResult = { live: boolean; ok: boolean; error?: string };
 type View = { found: boolean; pr: any; state: any };
@@ -27,7 +29,6 @@ export interface RequestHandlerDependencies {
   prLocks: KeyedLock;
   resourceQueue: SerialQueue;
   analysisJobs: Map<string, { controller: AbortController; sessionId?: string }>;
-  notifications: NotificationService;
 
   ensureLoaded(): Promise<void>;
   snapshotState(): any;
@@ -44,8 +45,7 @@ export interface RequestHandlerDependencies {
   touch(analysisRun?: AnalysisRunTransaction): Promise<void>;
   detailPr(pr: Pr): any;
   resolveRepoPath(ref: any, cwd: string): Promise<string>;
-  refreshPrLocked(key: string): Promise<SyncResult>;
-  pullCommentsLocked(key: string): Promise<SyncResult>;
+  syncPrLocked(key: string, options?: { refresh?: boolean; pull?: boolean }): Promise<SyncResult>;
   syncPrKey(key: string, options: { refresh?: boolean; pull?: boolean }): Promise<SyncResult>;
   refreshAll(force: boolean): Promise<void>;
   createPrRecord: typeof import('../config.js').createPrRecord;
@@ -58,16 +58,14 @@ export interface RequestHandlerDependencies {
   removePrForDeletion(key: string): Promise<{ removed: Pr; sessionId: string } | null>;
   maybeStartAnalysis(pr: Pr, options?: any): AnalysisRunTransaction | undefined;
   invalidateNotifyAttempts(key: string, kind?: 'review'): void;
-  reviewNotificationFingerprint: typeof import('../core.js').reviewNotificationFingerprint;
   normalizeFix: typeof import('../config.js').normalizeFix;
-  parsePrRef: typeof import('../core.js').parsePrRef;
   deleteLocalResources: typeof import('../adapters/git.js').deleteLocalResources;
   cleanupFixWorktree: typeof import('../adapters/git.js').cleanupFixWorktree;
   cleanupAnalysisWorktree: typeof import('../adapters/git.js').cleanupAnalysisWorktree;
   ensureWorkspaceForRepo(pr: Pr | null, repoPath: string): Promise<{ id: string; path: string }>;
   prepareFixWorktree: typeof import('../adapters/git.js').prepareFixWorktree;
   installWorktreeDependencies: typeof import('../adapters/git.js').installWorktreeDependencies;
-  buildFixPrompt: typeof import('../core.js').buildFixPrompt;
+  buildFixPrompt?: typeof import('../domain/prompts.js').buildFixPrompt;
   startFixSession(pr: Pr, prompt: string, workspace: { id?: string; path: string }): Promise<any>;
   cancelSession(sessionId: string): Promise<any>;
 }
@@ -75,56 +73,35 @@ export interface RequestHandlerDependencies {
 export function createRequestHandler(deps: RequestHandlerDependencies): (req: any, res: any) => Promise<void> {
   const {
     apiPath: API_PATH,
-    dataDir: DATA_DIR,
-    configFile: CONFIG_FILE,
-    currentConfig,
     stateQueue,
-    configQueue,
     prLocks,
     resourceQueue,
     analysisJobs,
-    ensureLoaded,
     snapshotState,
     publicConfig,
-    applyRuntimeConfig,
-    validateConfigInput,
-    normalizeRuntimeConfig,
     isConfigured,
-    pollOnce,
     viewState,
     readPrSnapshot,
-    ensurePrLocalPath,
     findLivePr,
     touch,
     detailPr,
-    resolveRepoPath,
-    refreshPrLocked,
-    pullCommentsLocked,
-    syncPrKey,
-    refreshAll,
-    createPrRecord,
-    ensureNotify,
+    syncPrLocked,
     ensureAnalysis,
-    ensureFix,
-    prKeys,
-    insertPrIfAbsent,
-    rollbackPendingPr,
-    removePrForDeletion,
-    maybeStartAnalysis,
-    invalidateNotifyAttempts,
-    reviewNotificationFingerprint,
     normalizeFix,
-    parsePrRef,
-    deleteLocalResources,
-    cleanupFixWorktree,
-    cleanupAnalysisWorktree,
-    ensureWorkspaceForRepo,
-    prepareFixWorktree,
-    installWorktreeDependencies,
-    buildFixPrompt,
-    startFixSession,
-    cancelSession
+    buildFixPrompt = domainBuildFixPrompt
   } = deps;
+  const updateLocalPr = async <T>(key: string, change: (pr: Pr) => T | Promise<T>): Promise<T | null> => {
+    const snapshot = await readPrSnapshot(key);
+    if (!snapshot) return null;
+    await deps.ensurePrLocalPath(snapshot);
+    return stateQueue.run(async () => {
+      const pr = findLivePr(key);
+      if (!pr) return null;
+      if (snapshot.repoPath) pr.repoPath = snapshot.repoPath;
+      if (snapshot.cwd) pr.cwd = snapshot.cwd;
+      return change(pr);
+    });
+  };
   return async function handleRequest(req: any, res: any): Promise<void> {
     const send = (status: number, payload: any): void => {
       try {
@@ -135,7 +112,7 @@ export function createRequestHandler(deps: RequestHandlerDependencies): (req: an
       }
     };
     try {
-      await ensureLoaded();
+      await deps.ensureLoaded();
       const url = new URL(req.url || '/', 'http://localhost');
       const route = url.pathname.startsWith(API_PATH) ? url.pathname.slice(API_PATH.length) || '/' : '';
       if (req.method === 'GET' && route === '/state') {
@@ -167,35 +144,25 @@ export function createRequestHandler(deps: RequestHandlerDependencies): (req: an
       const body = await readBody(req),
         key = typeof body?.key === 'string' ? body.key : '';
       if (route === '/config') {
-        await configQueue.run(async () => {
+        await deps.configQueue.run(async () => {
           const base = await stateQueue.run(async () => publicConfig());
-          const next = await validateConfigInput(body),
-            merged = normalizeRuntimeConfig({ ...base, ...next }, currentConfig);
-          await fsp.mkdir(DATA_DIR, { recursive: true });
-          await fsp.writeFile(CONFIG_FILE, JSON.stringify(merged, null, 2), 'utf8');
+          const next = await deps.validateConfigInput(body),
+            merged = deps.normalizeRuntimeConfig({ ...base, ...next }, deps.currentConfig);
+          await fsp.mkdir(deps.dataDir, { recursive: true });
+          await fsp.writeFile(deps.configFile, JSON.stringify(merged, null, 2), 'utf8');
           const keys = await stateQueue.run(async () => {
-            applyRuntimeConfig(merged);
-            return prKeys();
+            deps.applyRuntimeConfig(merged);
+            return deps.prKeys();
           });
           // Re-resolve only missing/stale paths, under each PR's own lock so
           // a concurrent refresh of another PR is never overwritten.
           for (const prKey of keys) {
-            await prLocks.run(prKey, async () => {
-              const snapshot = await readPrSnapshot(prKey);
-              if (!snapshot) return;
-              await ensurePrLocalPath(snapshot);
-              await stateQueue.run(async () => {
-                const live = findLivePr(prKey);
-                if (!live) return;
-                if (snapshot.repoPath) live.repoPath = snapshot.repoPath;
-                if (snapshot.cwd) live.cwd = snapshot.cwd;
-              });
-            });
+            await prLocks.run(prKey, () => updateLocalPr(prKey, () => {}));
           }
           await stateQueue.run(() => touch());
         });
         const view = await viewState();
-        if (isConfigured()) void pollOnce();
+        if (isConfigured()) void deps.pollOnce();
         return send(200, { ok: true, config: await stateQueue.run(async () => publicConfig()), state: view.state });
       }
       if (!isConfigured()) return send(409, { ok: false, error: '请先点击列表页“配置”，设置本地仓库根目录后再使用插件' });
@@ -206,24 +173,19 @@ export function createRequestHandler(deps: RequestHandlerDependencies): (req: an
           const before = await viewState(ref.key);
           if (before.pr) return { status: 200, payload: { ok: true, existing: true, pr: before.pr, state: before.state } };
           const now = new Date().toISOString(),
-            repoPath = await resolveRepoPath(ref, ''),
-            pr = createPrRecord(ref, { title: `PR #${ref.number}`, state: 'unknown', author: '', cwd: repoPath, repoPath, createdAt: now }, now);
-          const raced = await stateQueue.run(async () => {
-            const existing = findLivePr(ref.key);
-            if (existing) return { pr: detailPr(existing), state: snapshotState() };
-            return insertPrIfAbsent(pr);
-          });
+            repoPath = await deps.resolveRepoPath(ref, ''),
+            pr = deps.createPrRecord(ref, { title: `PR #${ref.number}`, state: 'unknown', author: '', cwd: repoPath, repoPath, createdAt: now }, now);
+          const raced = await stateQueue.run(async () => deps.insertPrIfAbsent(pr));
           if (raced) return { status: 200, payload: { ok: true, existing: true, pr: raced.pr, state: raced.state } };
-          const refreshed = await refreshPrLocked(ref.key);
+          const refreshed = await syncPrLocked(ref.key);
           if (!refreshed.live || !refreshed.ok) {
             // Only this add owns the pending record while prLocks is held, but
             // re-check its identity before rolling back to be defensive.
             const after = await stateQueue.run(async () => {
-              return rollbackPendingPr(pr);
+              return deps.rollbackPendingPr(pr);
             });
             return { status: 502, payload: { ok: false, error: refreshed.error || '无法获取 PR 信息，请检查链接和 gitcode 登录状态', state: after } };
           }
-          await pullCommentsLocked(ref.key);
           const after = await viewState(ref.key);
           const current = after.pr;
           return {
@@ -237,11 +199,11 @@ export function createRequestHandler(deps: RequestHandlerDependencies): (req: an
       }
       if (route === '/refresh' || route === '/pull') {
         if (route === '/refresh' && !key) {
-          await refreshAll(true);
+          await deps.refreshAll(true);
           const view = await viewState();
           return send(200, { ok: true, state: view.state });
         }
-        const result = route === '/pull' ? await syncPrKey(key, { refresh: false, pull: true }) : await syncPrKey(key, { refresh: true, pull: true });
+        const result = route === '/pull' ? await deps.syncPrKey(key, { refresh: false, pull: true }) : await deps.syncPrKey(key, { refresh: true, pull: true });
         const view = await viewState(key);
         if (!result.live || !view.pr) return send(404, { ok: false, error: '未找到该 PR', state: view.state });
         if (route === '/pull')
@@ -256,8 +218,8 @@ export function createRequestHandler(deps: RequestHandlerDependencies): (req: an
           comment.decision = body?.decision === 'needs-fix' && !comment.resolved ? 'needs-fix' : 'ignored';
           comment.manualDecision = true;
           // Manual decisions update local state only (no Feishu send) and advance the read fingerprint so the next poll does not catch up.
-          ensureNotify(pr).review.fingerprint = reviewNotificationFingerprint(pr);
-          invalidateNotifyAttempts(key, 'review');
+          deps.ensureNotify(pr).review.fingerprint = reviewNotificationFingerprint(pr);
+          deps.invalidateNotifyAttempts(key, 'review');
           await touch();
           return { ok: true, pr: detailPr(pr), state: snapshotState() };
         });
@@ -265,20 +227,13 @@ export function createRequestHandler(deps: RequestHandlerDependencies): (req: an
         return send(200, outcome);
       }
       if (route === '/analyze') {
-        const outcome = await prLocks.run(key, async () => {
-          const snapshot = await readPrSnapshot(key);
-          if (!snapshot) return null;
-          await ensurePrLocalPath(snapshot);
-          return stateQueue.run(async () => {
-            const pr = findLivePr(key);
-            if (!pr) return null;
-            if (snapshot.repoPath) pr.repoPath = snapshot.repoPath;
-            if (snapshot.cwd) pr.cwd = snapshot.cwd;
-            const analysisRun = maybeStartAnalysis(pr, { force: true });
+        const outcome = await prLocks.run(key, () =>
+          updateLocalPr(key, async pr => {
+            const analysisRun = deps.maybeStartAnalysis(pr, { force: true });
             await touch(analysisRun);
             return { ok: true, pr: detailPr(pr), state: snapshotState() };
-          });
-        });
+          })
+        );
         if (!outcome) return send(404, { ok: false, error: '未找到该 PR' });
         return send(200, outcome);
       }
@@ -306,7 +261,7 @@ export function createRequestHandler(deps: RequestHandlerDependencies): (req: an
           }
           const working = structuredClone(snapshot),
             before = JSON.stringify(working);
-          const result = await resourceQueue.run(() => deleteLocalResources(working, kind, { force: Boolean(body?.force) }));
+          const result = await resourceQueue.run(() => deps.deleteLocalResources(working, kind, { force: Boolean(body?.force) }));
           if (JSON.stringify(working) !== before) {
             await stateQueue.run(async () => {
               const pr = findLivePr(key);
@@ -329,7 +284,7 @@ export function createRequestHandler(deps: RequestHandlerDependencies): (req: an
       }
       if (route === '/delete') {
         const removed = await prLocks.run(key, async () => {
-          const gone = await stateQueue.run(async () => removePrForDeletion(key));
+          const gone = await stateQueue.run(async () => deps.removePrForDeletion(key));
           if (!gone) return null;
           const warnings: string[] = [];
           const cleanup = resourceQueue.run(async () => {
@@ -337,14 +292,14 @@ export function createRequestHandler(deps: RequestHandlerDependencies): (req: an
             try {
               const fix = normalizeFix(gone.removed.fix);
               if (fix.worktreeDir) {
-                const result = await cleanupFixWorktree(gone.removed.repoPath, fix);
+                const result = await deps.cleanupFixWorktree(gone.removed.repoPath, fix);
                 if (result.warning) warnings.push(result.warning);
                 if (result.kept && !result.warning) warnings.push(`修复工作区已保留：${fix.worktreeDir}`);
               }
               const analysisDir = gone.removed.analysis?.worktreeDir || '';
               if (analysisDir) {
                 try {
-                  await cleanupAnalysisWorktree(gone.removed.repoPath, analysisDir);
+                  await deps.cleanupAnalysisWorktree(gone.removed.repoPath, analysisDir);
                 } catch (error) {
                   warnings.push(`清理分析工作区失败：${messageOf(error)}`);
                 }
@@ -355,7 +310,7 @@ export function createRequestHandler(deps: RequestHandlerDependencies): (req: an
           });
           const cancel = gone.sessionId
             ? Promise.resolve()
-                .then(() => cancelSession(gone.sessionId))
+                .then(() => deps.cancelSession(gone.sessionId))
                 .catch(() => {
                   /* deleting a PR must not fail because its session already disappeared */
                 })
@@ -369,14 +324,7 @@ export function createRequestHandler(deps: RequestHandlerDependencies): (req: an
       }
       if (route === '/fix') {
         const outcome = await prLocks.run(key, async () => {
-          const snapshot = await readPrSnapshot(key);
-          if (!snapshot) return { status: 404, payload: { ok: false, error: '未找到该 PR' } };
-          await ensurePrLocalPath(snapshot);
-          const local = await stateQueue.run(async () => {
-            const pr = findLivePr(key);
-            if (!pr) return null;
-            if (snapshot.repoPath) pr.repoPath = snapshot.repoPath;
-            if (snapshot.cwd) pr.cwd = snapshot.cwd;
+          const local = await updateLocalPr(key, async pr => {
             await touch();
             return structuredClone(pr);
           });
@@ -393,13 +341,13 @@ export function createRequestHandler(deps: RequestHandlerDependencies): (req: an
             // Preparation + metadata publish are ordered against sweep/cleanup
             // on the resource queue. Only this PR's work is blocked by prLocks.
             const prepared = await resourceQueue.run(async () => {
-              const ws = await ensureWorkspaceForRepo(local, repoPath);
+              const ws = await deps.ensureWorkspaceForRepo(local, repoPath);
               local.workspaceDir = ws.path;
-              const info = await prepareFixWorktree(local, repoPath, ws.path);
+              const info = await deps.prepareFixWorktree(local, repoPath, ws.path);
               // Choose the policy for this fix only once the worktree is ready.
               // Metadata, installation and the prompt must agree even if the
               // global setting changes while preparation is in flight.
-              installMode = currentConfig.installDependencies;
+              installMode = deps.currentConfig.installDependencies;
               const previousFix = normalizeFix(local.fix);
               const nextFix = normalizeFix({
                 ...previousFix,
@@ -434,27 +382,23 @@ export function createRequestHandler(deps: RequestHandlerDependencies): (req: an
             return { status: 500, payload: { ok: false, error: messageOf(error) } };
           }
           const workingFix = normalizeFix(local.fix);
+          const commitFix = (changes: object) =>
+            stateQueue.run(async () => {
+              const pr = findLivePr(key);
+              if (!pr) return;
+              Object.assign(deps.ensureFix(pr), changes);
+              await touch();
+            });
           if (installMode === 'before-fix') {
             try {
-              const install = await installWorktreeDependencies(fixInfo.dir);
+              const install = await deps.installWorktreeDependencies(fixInfo.dir);
               workingFix.installCommand = install.command || '';
               workingFix.installError = '';
-              await stateQueue.run(async () => {
-                const pr = findLivePr(key);
-                if (!pr) return;
-                ensureFix(pr).installCommand = workingFix.installCommand;
-                workingFix.installError = '';
-                await touch();
-              });
+              await commitFix({ installCommand: workingFix.installCommand });
             } catch (error) {
               const installError = messageOf(error);
               workingFix.installError = installError;
-              await stateQueue.run(async () => {
-                const pr = findLivePr(key);
-                if (!pr) return;
-                ensureFix(pr).installError = installError;
-                await touch();
-              });
+              await commitFix({ installError });
               const view = await viewState(key);
               if (!view.pr) return { status: 404, payload: { ok: false, error: '该 PR 已被删除', state: view.state } };
               return { status: 500, payload: { ok: false, error: installError, pr: view.pr, state: view.state } };
@@ -474,14 +418,9 @@ export function createRequestHandler(deps: RequestHandlerDependencies): (req: an
             headCommit: workingFix.baseCommit,
             installDependencies: installMode
           });
-          const result = await startFixSession(local, prompt, workspace);
+          const result = await deps.startFixSession(local, prompt, workspace);
           if (result.sessionId) workingFix.sessionId = result.sessionId;
-          await stateQueue.run(async () => {
-            const pr = findLivePr(key);
-            if (!pr) return;
-            if (result.sessionId) ensureFix(pr).sessionId = result.sessionId;
-            await touch();
-          });
+          await commitFix(result.sessionId ? { sessionId: result.sessionId } : {});
           const view = await viewState(key);
           if (!view.pr) return { status: 404, payload: { ok: false, error: '该 PR 已被删除', state: view.state } };
           if (!result.ok)

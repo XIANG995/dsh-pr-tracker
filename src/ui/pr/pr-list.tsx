@@ -1,6 +1,6 @@
 import React from 'react';
 import { formatTime, pipelineLabel, stateLabel, type Pr, type Translate } from '../api.js';
-import { Badge } from '../components.js';
+import { ActionButton, Badge } from '../components.js';
 
 export function PrList({
   t,
@@ -41,7 +41,7 @@ export function PrList({
             </div>
             <div className="badges">
               <Badge tone={pr.state}>{stateLabel(t, pr.state)}</Badge>
-              <Badge tone={pr.pipelineStatus}>{`${t('pipelineShort')} ${pipelineLabel(t, pr.pipelineStatus)}`}</Badge>
+              <Badge tone={pr.pipelineStatus}>{`${t('pipeline')} ${pipelineLabel(t, pr.pipelineStatus)}`}</Badge>
               {pr.mergeable ? (
                 <Badge tone="success">{t('mergeable')}</Badge>
               ) : pr.reviewPending ? (
@@ -65,16 +65,9 @@ export function PrList({
           >
             {t('copyLink')}
           </button>
-          <button
-            type="button"
-            className="smallBtn deleteBtn"
-            disabled={busy === `delete:${pr.key}`}
-            onClick={() => {
-              void deletePr(pr.key);
-            }}
-          >
-            {busy === `delete:${pr.key}` ? t('deleting') : t('delete')}
-          </button>
+          <ActionButton className="smallBtn deleteBtn" busy={busy === `delete:${pr.key}`} busyChildren={t('deleting')} disabled={busy === `delete:${pr.key}`} onClick={() => void deletePr(pr.key)}>
+            {t('delete')}
+          </ActionButton>
         </div>
       ))}
     </div>

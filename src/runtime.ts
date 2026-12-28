@@ -9,7 +9,6 @@ import {
   attachFileLinks,
   autoAnalysisUsed,
   buildAnalysisPrompt,
-  buildFixPrompt,
   expandPathTemplate,
   extractAnalysisFromRecords,
   extractOwnedOpenPrs,
@@ -28,9 +27,7 @@ import {
   normalizeRun,
   parseGitCodeLogin,
   parseJsonLoose,
-  parsePrRef,
   readSessionToolResult,
-  reviewNotificationFingerprint,
   summarizePipelineForHead,
   syncAnalysisDecisions,
   syncSuggestionResolution,
@@ -73,7 +70,7 @@ import { createLarkGateway } from './adapters/lark.js';
 import { createRequestHandler } from './server/routes.js';
 import { NotificationService } from './application/notification-service.js';
 import type { NotificationKind } from './application/notification-attempts.js';
-import type { AnalysisRunTransaction, AnalysisRunTrigger } from './storage/analysis-history.js';
+import type { AnalysisRunFinish, AnalysisRunTransaction, AnalysisRunTrigger } from './storage/analysis-history.js';
 import type { Pr } from './types.js';
 const templateListField = z.preprocess(value => {
   const list = Array.isArray(value) ? value : typeof value === 'string' ? value.split(/\r?\n/) : [];
@@ -133,6 +130,15 @@ export function apply(ctx: any, config: any): void {
   let pollTimerDispose: (() => void) | null = null,
     restartPollTimer: (() => void) | null = null;
   let store: TrackerStore | null = null;
+  const disposePollTimer = (): void => {
+    if (!pollTimerDispose) return;
+    try {
+      pollTimerDispose();
+    } catch {
+      /* ignore */
+    }
+    pollTimerDispose = null;
+  };
   const isConfigured = (): boolean => Boolean(currentConfig.localRepoRoot.trim());
   const ensureStore = (): TrackerStore => store || (store = openStore(DB_FILE));
   const publicConfig = () => ({ ...currentConfig, localPathTemplates: [...currentConfig.localPathTemplates], analysisModel: currentConfig.analysisModel ? { ...currentConfig.analysisModel } : null });
@@ -336,9 +342,6 @@ export function apply(ctx: any, config: any): void {
     lark: createLarkGateway(() => feishu)
   });
   const invalidateNotifyAttempts = (key: string, kind?: NotificationKind): void => notifications.invalidate(key, kind);
-  const maybeNotifyPipeline = (pr: Pr): Promise<void> => notifications.maybeNotifyPipeline(pr);
-  const maybeNotifyReview = (pr: Pr): Promise<void> => notifications.maybeNotifyReview(pr);
-  const maybeNotifyMergeable = (pr: Pr): Promise<void> => notifications.maybeNotifyMergeable(pr);
   type PrDataFetch = {
     now: string;
     repoPath: string;
@@ -424,7 +427,7 @@ export function apply(ctx: any, config: any): void {
         }
       }
       await touch();
-      if (notifyPipeline) void maybeNotifyPipeline(pr).catch(error => console.warn('[dsh-pr-tracker] pipeline notification failed:', messageOf(error)));
+      if (notifyPipeline) void notifications.maybeNotifyPipeline(pr);
       return { live: true, ok: true };
     });
   type CommentsFetch = { now: string; repoPath: string; cwd: string; ok: boolean; auth?: boolean; error?: string; comments?: any[] };
@@ -483,8 +486,8 @@ export function apply(ctx: any, config: any): void {
         if (isAnalysisCurrent(analysis, pr.comments)) syncAnalysisDecisions(pr.comments, analysis.items);
       }
       const analysisRun = maybeStartAnalysis(pr);
-      void maybeNotifyReview(pr).catch(error => console.warn('[dsh-pr-tracker] review notification failed:', messageOf(error)));
-      void maybeNotifyMergeable(pr).catch(error => console.warn('[dsh-pr-tracker] mergeable notification failed:', messageOf(error)));
+      void notifications.maybeNotifyReview(pr);
+      void notifications.maybeNotifyMergeable(pr);
       await touch(analysisRun);
       return { live: true, ok: true };
     });
@@ -500,16 +503,16 @@ export function apply(ctx: any, config: any): void {
     if (!snapshot) return { live: false, ok: false, error: '未找到该 PR' };
     return commitCommentsData(key, await fetchCommentsData(snapshot, new Date().toISOString()));
   };
-  const syncPrKey = (key: string, options: { refresh?: boolean; pull?: boolean } = {}): Promise<PrDataResult> =>
-    prLocks.run(key, async () => {
-      let result: PrDataResult = { live: true, ok: true };
-      if (options.refresh !== false) {
-        result = await refreshPrLocked(key);
-        if (!result.live || !result.ok) return result;
-      }
-      if (options.pull !== false) return pullCommentsLocked(key);
-      return result;
-    });
+  const syncPrLocked = async (key: string, options: { refresh?: boolean; pull?: boolean } = {}): Promise<PrDataResult> => {
+    let result: PrDataResult = { live: true, ok: true };
+    if (options.refresh !== false) {
+      result = await refreshPrLocked(key);
+      if (!result.live || !result.ok) return result;
+    }
+    if (options.pull !== false) return pullCommentsLocked(key);
+    return result;
+  };
+  const syncPrKey = (key: string, options: { refresh?: boolean; pull?: boolean } = {}): Promise<PrDataResult> => prLocks.run(key, () => syncPrLocked(key, options));
   // Caller holds the PR lock. The global resource lock guards worktree and
   // branch mutations against creation/sweep on other PRs.
   const cleanupClosedPrLocked = async (key: string): Promise<void> =>
@@ -691,21 +694,22 @@ export function apply(ctx: any, config: any): void {
         const pr = requireAnalysisPr(key, generation);
         return change(pr);
       });
+    const runFinish = (status: AnalysisRunFinish['status'], finishedAt: string, pr?: Pr, extra: Partial<AnalysisRunFinish> = {}): AnalysisRunTransaction => ({
+      finish: {
+        runId,
+        status,
+        finishedAt,
+        fingerprint,
+        headSha: pr ? String(pr.headSha || '') : runHeadSha,
+        sourceCommit: runSourceCommit,
+        sessionId,
+        model: runModel,
+        ...extra
+      }
+    });
     const markRunCancelled = async (): Promise<void> => {
       try {
-        await persist({
-          finish: {
-            runId,
-            status: 'cancelled',
-            finishedAt: new Date().toISOString(),
-            fingerprint,
-            headSha: runHeadSha,
-            sourceCommit: runSourceCommit,
-            sessionId,
-            model: runModel,
-            error: '分析已取消'
-          }
-        });
+        await persist(runFinish('cancelled', new Date().toISOString(), undefined, { error: '分析已取消' }));
       } catch (persistError) {
         console.warn('[dsh-pr-tracker] analysis history update failed:', messageOf(persistError));
       }
@@ -731,19 +735,14 @@ export function apply(ctx: any, config: any): void {
           const analysis = ensureAnalysis(pr),
             finishedAt = new Date().toISOString();
           Object.assign(analysis, { status: 'done', finishedAt, error: '' });
-          await touch({
-            finish: {
-              runId,
-              status: 'skipped',
-              finishedAt,
+          await touch(
+            runFinish('skipped', finishedAt, pr, {
               fingerprint: String(analysis.fingerprint || fingerprint),
-              headSha: String(pr.headSha || ''),
               sourceCommit: '',
               sessionId: String(analysis.sessionId || ''),
-              model: runModel,
               error: ''
-            }
-          });
+            })
+          );
         });
         return;
       }
@@ -823,16 +822,9 @@ export function apply(ctx: any, config: any): void {
         analysis.suggestions = mergeAnalysisSuggestions(analysis.suggestions, raw, pr.comments, now);
         Object.assign(analysis, { summary: normalized.summary, items: normalized.items, status: 'done', finishedAt: now, error: '' });
         syncAnalysisDecisions(pr.comments, normalized.items);
-        await touch({
-          finish: {
-            runId,
-            status: 'done',
-            finishedAt: now,
-            fingerprint,
-            headSha: String(pr.headSha || ''),
-            sourceCommit: runSourceCommit,
+        await touch(
+          runFinish('done', now, pr, {
             sessionId: String(analysis.sessionId || ''),
-            model: runModel,
             summary: normalized.summary,
             error: '',
             items: normalized.items.map(item => ({
@@ -841,18 +833,13 @@ export function apply(ctx: any, config: any): void {
               reason: String(item.reason || ''),
               suggestion: String(item.suggestion || '')
             }))
-          }
-        });
+          })
+        );
       });
     } catch (error) {
       const cancelled = error instanceof AnalysisCancelled || !isAnalysisActive(key, generation);
       if (cancelled) {
         await markRunCancelled();
-        try {
-          if (sessionId) await ctx.sessionController.cancel({ sessionId });
-        } catch {
-          /* ignore cancel failure */
-        }
       } else {
         try {
           await commit(async pr => {
@@ -860,36 +847,24 @@ export function apply(ctx: any, config: any): void {
             analysis.status = 'error';
             analysis.error = messageOf(error);
             analysis.finishedAt = new Date().toISOString();
-            await touch({
-              finish: {
-                runId,
-                status: 'failed',
-                finishedAt: analysis.finishedAt,
-                fingerprint,
-                headSha: String(pr.headSha || ''),
-                sourceCommit: runSourceCommit,
-                sessionId: String(analysis.sessionId || ''),
-                model: runModel,
-                error: analysis.error
-              }
-            });
+            await touch(runFinish('failed', analysis.finishedAt, pr, { sessionId: String(analysis.sessionId || ''), error: analysis.error }));
           });
         } catch (commitError) {
           if (!(commitError instanceof AnalysisCancelled)) throw commitError;
           await markRunCancelled();
         }
-        try {
-          if (sessionId) await ctx.sessionController.cancel({ sessionId });
-        } catch {
-          /* ignore cancel failure */
-        }
+      }
+      try {
+        if (sessionId) await ctx.sessionController.cancel({ sessionId });
+      } catch {
+        /* ignore cancel failure */
       }
     } finally {
       // Notifications only observe the committed, still-live state.
       try {
         await stateQueue.run(async () => {
           const pr = requireAnalysisPr(key, generation);
-          void maybeNotifyReview(pr).catch(error => console.warn('[dsh-pr-tracker] review notification failed:', messageOf(error)));
+          void notifications.maybeNotifyReview(pr);
         });
       } catch (error) {
         if (!(error instanceof AnalysisCancelled) && !disposed) console.warn('[dsh-pr-tracker] analysis notification scheduling failed:', messageOf(error));
@@ -961,10 +936,7 @@ export function apply(ctx: any, config: any): void {
         const snapshot = await readPrSnapshot(key);
         if (!snapshot) return;
         const closed = snapshot.state === 'merged' || snapshot.state === 'closed';
-        if (!closed || force) {
-          const refreshed = await refreshPrLocked(key);
-          if (refreshed.live && refreshed.ok) await pullCommentsLocked(key);
-        }
+        if (!closed || force) await syncPrLocked(key);
         const latest = await readPrSnapshot(key);
         if (!latest) return;
         const retryMergedBranch = latest.state === 'merged' && Boolean(latest.fix?.branch) && currentConfig.deleteFixBranchOnMerge !== false;
@@ -1071,27 +1043,28 @@ export function apply(ctx: any, config: any): void {
       }
       next.localPathTemplates = templates;
     }
-    if ('pollIntervalSeconds' in body) {
-      const value = Number(body.pollIntervalSeconds);
-      if (!Number.isFinite(value) || value < 10 || value > 3600) throw new Error('轮询间隔必须在 10 到 3600 秒之间');
-      next.pollIntervalSeconds = Math.round(value);
-    }
-    if ('pollWindowStart' in body) {
-      if (!isPollWindowTime(body.pollWindowStart)) throw new Error('轮询开始时间格式必须为 HH:mm（例如 08:00）');
-      next.pollWindowStart = body.pollWindowStart;
-    }
-    if ('pollWindowEnd' in body) {
-      if (!isPollWindowTime(body.pollWindowEnd)) throw new Error('轮询结束时间格式必须为 HH:mm（例如 23:59）');
-      next.pollWindowEnd = body.pollWindowEnd;
-    }
-    if (('pollWindowStart' in body || 'pollWindowEnd' in body) && (next.pollWindowStart ?? currentConfig.pollWindowStart) === (next.pollWindowEnd ?? currentConfig.pollWindowEnd))
-      throw new Error('轮询开始时间和结束时间不能相同');
-    if ('autoAnalysis' in body) next.autoAnalysis = toBoolean(body.autoAnalysis);
-    if ('deleteFixBranchOnMerge' in body) next.deleteFixBranchOnMerge = toBoolean(body.deleteFixBranchOnMerge);
-    if ('analysisTimeoutSeconds' in body) {
-      const value = Number(body.analysisTimeoutSeconds);
-      if (!Number.isFinite(value) || value < 30 || value > 3600) throw new Error('分析超时必须在 30 到 3600 秒之间');
-      next.analysisTimeoutSeconds = Math.round(value);
+    const fields = [
+      ['pollIntervalSeconds', 'number', 10, 3600, '轮询间隔必须在 10 到 3600 秒之间'],
+      ['pollWindowStart', 'time', '轮询开始时间格式必须为 HH:mm（例如 08:00）'],
+      ['pollWindowEnd', 'time', '轮询结束时间格式必须为 HH:mm（例如 23:59）'],
+      ['autoAnalysis', 'boolean'],
+      ['deleteFixBranchOnMerge', 'boolean'],
+      ['analysisTimeoutSeconds', 'number', 30, 3600, '分析超时必须在 30 到 3600 秒之间']
+    ] as const;
+    for (const [key, kind, min, max, message] of fields) {
+      if (key in body) {
+        if (kind === 'boolean') next[key] = toBoolean(body[key]);
+        else if (kind === 'time') {
+          if (!isPollWindowTime(body[key])) throw new Error(String(min));
+          next[key] = body[key];
+        } else {
+          const value = Number(body[key]);
+          if (!Number.isFinite(value) || value < Number(min) || value > Number(max)) throw new Error(message);
+          next[key] = Math.round(value);
+        }
+      }
+      if (key === 'pollWindowEnd' && ('pollWindowStart' in body || 'pollWindowEnd' in body) && (next.pollWindowStart ?? currentConfig.pollWindowStart) === (next.pollWindowEnd ?? currentConfig.pollWindowEnd))
+        throw new Error('轮询开始时间和结束时间不能相同');
     }
     if ('analysisModel' in body) {
       const rawModel = body.analysisModel,
@@ -1238,7 +1211,6 @@ export function apply(ctx: any, config: any): void {
     prLocks,
     resourceQueue,
     analysisJobs,
-    notifications,
     ensureLoaded,
     snapshotState,
     publicConfig,
@@ -1254,8 +1226,7 @@ export function apply(ctx: any, config: any): void {
     touch,
     detailPr,
     resolveRepoPath,
-    refreshPrLocked,
-    pullCommentsLocked,
+    syncPrLocked,
     syncPrKey,
     refreshAll,
     createPrRecord,
@@ -1296,16 +1267,13 @@ export function apply(ctx: any, config: any): void {
     },
     maybeStartAnalysis,
     invalidateNotifyAttempts,
-    reviewNotificationFingerprint,
     normalizeFix,
-    parsePrRef,
     deleteLocalResources,
     cleanupFixWorktree,
     cleanupAnalysisWorktree,
     ensureWorkspaceForRepo,
     prepareFixWorktree,
     installWorktreeDependencies,
-    buildFixPrompt,
     startFixSession,
     cancelSession: sessionId => ctx.sessionController.cancel({ sessionId })
   });
@@ -1403,18 +1371,13 @@ export function apply(ctx: any, config: any): void {
       // and the config above; no live PR record is mutated outside a transaction.
       for (const create of creates) {
         const existing = knownByKey.get(create.key);
-        if (!existing) {
-          const repoPath = await resolveRepoPath(create, cwd);
-          updates.push({ create, cwd, repoPath, title: create.title || `PR #${create.number}` });
-        } else {
-          const repoPath = existing.repoPath || (await resolveRepoPath(create, existing.cwd || cwd));
-          updates.push({
-            create,
-            cwd: existing.cwd || cwd,
-            repoPath,
-            title: existing.title || create.title || `PR #${create.number}`
-          });
-        }
+        const repoPath = existing?.repoPath || (await resolveRepoPath(create, existing?.cwd || cwd));
+        updates.push({
+          create,
+          cwd: existing?.cwd || cwd,
+          repoPath,
+          title: existing?.title || create.title || `PR #${create.number}`
+        });
       }
       const changed = await stateQueue.run(async () => {
         if (disposed) return false;
@@ -1491,14 +1454,7 @@ export function apply(ctx: any, config: any): void {
         postCreateRefreshTimer = null;
       }
       restartPollTimer = null;
-      if (pollTimerDispose) {
-        try {
-          pollTimerDispose();
-        } catch {
-          /* ignore */
-        }
-        pollTimerDispose = null;
-      }
+      disposePollTimer();
       // Invalidate every analysis job before aborting it. The waiters and the
       // cancelled-job commit path both observe the cleared map.
       const jobs = [...analysisJobs.values()];
@@ -1558,14 +1514,7 @@ export function apply(ctx: any, config: any): void {
   );
   ctx.effect(() => {
     restartPollTimer = () => {
-      if (pollTimerDispose) {
-        try {
-          pollTimerDispose();
-        } catch {
-          /* ignore */
-        }
-        pollTimerDispose = null;
-      }
+      disposePollTimer();
       pollTimerDispose = ctx.timer.interval(() => {
         void pollOnce();
       }, currentConfig.pollIntervalSeconds * 1000);
@@ -1573,14 +1522,7 @@ export function apply(ctx: any, config: any): void {
     restartPollTimer();
     return () => {
       restartPollTimer = null;
-      if (pollTimerDispose) {
-        try {
-          pollTimerDispose();
-        } catch {
-          /* ignore */
-        }
-        pollTimerDispose = null;
-      }
+      disposePollTimer();
     };
   }, 'dsh-pr-tracker: poll interval');
   ctx.effect(() => {

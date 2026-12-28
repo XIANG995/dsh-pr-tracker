@@ -1,12 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { apiRequest, EMPTY_SNAPSHOT, errorMessage, mergeSnapshot, type ApiData, type Pr, type Snapshot, type Translate } from '../api.js';
+import { apiRequest, EMPTY_SNAPSHOT, errorMessage, mergeSnapshot, post, type ApiData, type Pr, type Snapshot, type Translate } from '../api.js';
 import { detailKey, STATE_KEY } from './keys.js';
 
 export function useApplySnapshot() {
   const queryClient = useQueryClient();
   return (next: Partial<Snapshot> | null | undefined) => {
     if (!next) return;
-    queryClient.setQueryData<Snapshot>(STATE_KEY, old => (old ? mergeSnapshot(old, next) : mergeSnapshot(EMPTY_SNAPSHOT, next)));
+    queryClient.setQueryData<Snapshot>(STATE_KEY, old => mergeSnapshot(old ?? EMPTY_SNAPSHOT, next));
   };
 }
 
@@ -35,25 +35,17 @@ export function useTrackerStateQuery(t: Translate) {
     queryFn: async () => {
       const data = await apiRequest('/state', { method: 'GET' });
       if (!data.ok) throw new Error(data.error || t('error.load'));
-      const state = data.state || EMPTY_SNAPSHOT;
-      return {
-        prs: Array.isArray(state.prs) ? state.prs : [],
-        authError: state.authError || '',
-        updatedAt: state.updatedAt || '',
-        configured: typeof state.configured === 'boolean' ? state.configured : null
-      };
+      return mergeSnapshot(EMPTY_SNAPSHOT, data.state);
     },
     refetchInterval: 15000,
-    refetchIntervalInBackground: true,
-    retry: false,
-    refetchOnWindowFocus: false
+    refetchIntervalInBackground: true
   });
 }
 
 export function useTrackerMutations() {
-  const addMutation = useMutation({ mutationFn: (input: string) => apiRequest('/add', { method: 'POST', body: JSON.stringify({ input }) }) });
-  const refreshMutation = useMutation({ mutationFn: () => apiRequest('/refresh', { method: 'POST', body: JSON.stringify({}) }) });
-  const deleteMutation = useMutation({ mutationFn: (key: string) => apiRequest('/delete', { method: 'POST', body: JSON.stringify({ key }) }) });
+  const addMutation = useMutation({ mutationFn: (input: string) => post('/add', { input }) });
+  const refreshMutation = useMutation({ mutationFn: () => post('/refresh') });
+  const deleteMutation = useMutation({ mutationFn: (key: string) => post('/delete', { key }) });
   return { addMutation, refreshMutation, deleteMutation };
 }
 
@@ -66,25 +58,20 @@ export function useDetailQuery(t: Translate, selectedKey: string) {
       return data.pr;
     },
     enabled: Boolean(selectedKey),
-    retry: false,
     gcTime: 0,
     staleTime: 0,
-    refetchOnWindowFocus: false,
     refetchIntervalInBackground: true,
     refetchInterval: query => (query.state.data?.analysis?.status === 'running' ? 3000 : false)
   });
 }
 
 export function useDetailMutations(selectedKey: string) {
-  const refreshMutation = useMutation({ mutationFn: () => apiRequest('/refresh', { method: 'POST', body: JSON.stringify({ key: selectedKey }) }) });
-  const pullMutation = useMutation({ mutationFn: () => apiRequest('/pull', { method: 'POST', body: JSON.stringify({ key: selectedKey }) }) });
+  const refreshMutation = useMutation({ mutationFn: () => post('/refresh', { key: selectedKey }) });
+  const pullMutation = useMutation({ mutationFn: () => post('/pull', { key: selectedKey }) });
   const decisionMutation = useMutation({
-    mutationFn: (vars: { commentId: string | number; decision: string }) =>
-      apiRequest('/decision', { method: 'POST', body: JSON.stringify({ key: selectedKey, commentId: vars.commentId, decision: vars.decision }) })
+    mutationFn: (vars: { commentId: string | number; decision: string }) => post('/decision', { key: selectedKey, commentId: vars.commentId, decision: vars.decision })
   });
-  const analyzeMutation = useMutation({ mutationFn: () => apiRequest('/analyze', { method: 'POST', body: JSON.stringify({ key: selectedKey }) }) });
-  const fixMutation = useMutation({
-    mutationFn: (commentIds: (string | number)[]) => apiRequest('/fix', { method: 'POST', body: JSON.stringify({ key: selectedKey, commentIds }) })
-  });
+  const analyzeMutation = useMutation({ mutationFn: () => post('/analyze', { key: selectedKey }) });
+  const fixMutation = useMutation({ mutationFn: (commentIds: (string | number)[]) => post('/fix', { key: selectedKey, commentIds }) });
   return { refreshMutation, pullMutation, decisionMutation, analyzeMutation, fixMutation };
 }

@@ -58,11 +58,7 @@ export const analysisItemSchema = z.looseObject({
 });
 export type AnalysisItem = z.infer<typeof analysisItemSchema>;
 
-export const agentSuggestionSchema = z.looseObject({
-  commentId: idSchema.optional(),
-  verdict: z.string().optional(),
-  reason: z.string().optional(),
-  suggestion: z.string().optional(),
+export const agentSuggestionSchema = analysisItemSchema.extend({
   resolved: z.boolean().optional(),
   updatedAt: timestampSchema.optional()
 });

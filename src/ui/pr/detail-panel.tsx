@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { apiRequest, errorMessage, formatTime, type Pr, type Snapshot, type Translate } from '../api.js';
-import { Banner } from '../components.js';
+import { errorMessage, formatTime, post, type ApiData, type Pr, type Snapshot, type Translate } from '../api.js';
+import { ActionButton, Banner } from '../components.js';
 import { AnalysisSection } from './analysis-section.js';
 import { copyLinkWithNotice, groupRuns, needsFixCommentIds, sortRunsByTime, visibleCommentsFor } from './helpers.js';
 import { useActionRunner, useDetailMutations, useDetailQuery } from './hooks.js';
@@ -59,6 +59,11 @@ export function PrDetailView({
   }, [d, queryClient, selectedKey]);
   const setDetail = (pr: Pr) => queryClient.setQueryData<Pr>(detailKeyValue, pr);
   const { refreshMutation, pullMutation, decisionMutation, analyzeMutation, fixMutation } = useDetailMutations(selectedKey);
+  const runDetailAction = (name: string, action: () => Promise<ApiData>, notice: string, error: string) =>
+    runAction(name, action, data => {
+      if (data.pr) setDetail(data.pr);
+      if (data.ok) setNotice(notice);
+    }, error);
   const refresh = () =>
     runAction(
       'refresh-one',
@@ -71,16 +76,7 @@ export function PrDetailView({
       },
       t('error.refresh')
     );
-  const pull = () =>
-    runAction(
-      'pull',
-      () => pullMutation.mutateAsync(),
-      data => {
-        if (data.pr) setDetail(data.pr);
-        if (data.ok) setNotice(t('msg.pulled'));
-      },
-      t('error.pull')
-    );
+  const pull = () => runDetailAction('pull', () => pullMutation.mutateAsync(), t('msg.pulled'), t('error.pull'));
   const decide = (commentId: string | number, decision: string) =>
     runAction(
       'decision',
@@ -90,16 +86,7 @@ export function PrDetailView({
       },
       t('error.loadDetail')
     );
-  const analyze = () =>
-    runAction(
-      'analyze',
-      () => analyzeMutation.mutateAsync(),
-      data => {
-        if (data.pr) setDetail(data.pr);
-        if (data.ok) setNotice(t('msg.analyzed'));
-      },
-      t('error.analyze')
-    );
+  const analyze = () => runDetailAction('analyze', () => analyzeMutation.mutateAsync(), t('msg.analyzed'), t('error.analyze'));
   const startFix = () => {
     const ids = needsFixCommentIds(d?.comments || []);
     if (ids.length === 0) {
@@ -121,18 +108,16 @@ export function PrDetailView({
   const copyLink = (url: unknown) => copyLinkWithNotice(t, url, setError, setNotice);
   const deleteLocal = (kind: 'analysis' | 'fix') => {
     if (!d) return;
-    const path = kind === 'analysis' ? d.analysis?.worktreeDir || '' : d.fixWorktreeDir || '',
-      branch = kind === 'fix' ? d.fixBranch || '' : '';
+    const path = kind === 'analysis' ? d.analysis?.worktreeDir || '' : d.fixWorktreeDir || '';
+    const branch = kind === 'fix' ? d.fixBranch || '' : '';
     if (!path && !branch) return;
-    const confirmText = [
-      kind === 'analysis' ? t('deleteAnalysisConfirm') : t('deleteFixLocalConfirm'),
+    const details = [
       path ? `${kind === 'analysis' ? t('analysisWorktree') : t('fixWorktree')}: ${path}` : '',
       branch ? `${t('fixBranch')}: ${branch}` : ''
-    ]
-      .filter(Boolean)
-      .join('\n');
+    ].filter(Boolean);
+    const confirmText = [kind === 'analysis' ? t('deleteAnalysisConfirm') : t('deleteFixLocalConfirm'), ...details].join('\n');
     if (typeof window !== 'undefined' && typeof window.confirm === 'function' && !window.confirm(confirmText)) return;
-    const request = (force: boolean) => apiRequest('/delete-local', { method: 'POST', body: JSON.stringify({ key: selectedKey, kind, force }) });
+    const request = (force: boolean) => post('/delete-local', { key: selectedKey, kind, force });
     return runAction(
       `delete-local:${kind}`,
       async () => {
@@ -142,8 +127,7 @@ export function PrDetailView({
             t('deleteLocalRisk'),
             Number(data.changedFiles) > 0 ? `${t('deleteLocalChangedFiles')}: ${Number(data.changedFiles)}` : '',
             Number(data.extraCommits) > 0 ? `${t('deleteLocalExtraCommits')}: ${Number(data.extraCommits)}` : '',
-            path ? `${kind === 'analysis' ? t('analysisWorktree') : t('fixWorktree')}: ${path}` : '',
-            branch ? `${t('fixBranch')}: ${branch}` : ''
+            ...details
           ]
             .filter(Boolean)
             .join('\n');
@@ -167,6 +151,11 @@ export function PrDetailView({
   const activeGroup = runGroups.find(group => group.sha === selectedSha) || runGroups[0] || null;
   const shownRuns = activeGroup ? sortRunsByTime(activeGroup.runs || []) : [];
   const analysis = d?.analysis || {};
+  const pageActions = [
+    { id: 'refresh-one', label: t('refresh'), busyLabel: t('refreshing'), action: refresh, className: 'btn' },
+    { id: 'pull', label: t('pull'), busyLabel: t('pullBusy'), action: pull, className: 'btn' },
+    { id: 'fix', label: `${t('fix')} (${fixCount})`, busyLabel: t('fixBusy'), action: startFix, className: 'btnPrimary', disabled: fixCount === 0 }
+  ];
   return (
     <>
       <div className="header">
@@ -196,46 +185,15 @@ export function PrDetailView({
       ) : (
         <>
           <div className="pageActions">
-            <button
-              type="button"
-              className="btn"
-              disabled={Boolean(busy) || !configured}
-              onClick={() => {
-                void refresh();
-              }}
-            >
-              {busy === 'refresh-one' ? t('refreshing') : t('refresh')}
-            </button>
-            <button
-              type="button"
-              className="btn"
-              disabled={Boolean(busy) || !configured}
-              onClick={() => {
-                void pull();
-              }}
-            >
-              {busy === 'pull' ? t('pullBusy') : t('pull')}
-            </button>
-            <button
-              type="button"
-              className="btnPrimary"
-              disabled={Boolean(busy) || fixCount === 0 || !configured}
-              onClick={() => {
-                void startFix();
-              }}
-            >
-              {busy === 'fix' ? t('fixBusy') : `${t('fix')} (${fixCount})`}
-            </button>
+            {pageActions.map(action => (
+              <ActionButton key={action.id} className={action.className} busy={busy === action.id} busyChildren={action.busyLabel} disabled={Boolean(busy) || !configured || action.disabled} onClick={() => void action.action()}>
+                {action.label}
+              </ActionButton>
+            ))}
             {d.url ? (
-              <button
-                type="button"
-                className="btn"
-                onClick={() => {
-                  void copyLink(d.url);
-                }}
-              >
+              <ActionButton className="btn" onClick={() => void copyLink(d.url)}>
                 {t('copyLink')}
-              </button>
+              </ActionButton>
             ) : null}
           </div>
           <PrInfoGrid t={t} pr={d} analysis={analysis} busy={busy} configured={configured} deleteLocal={deleteLocal} />

@@ -13,28 +13,28 @@ export type LarkSendOutcome = { ok: true; messageId: string; chatId: string } | 
 export function createLarkGateway(getFeishu: () => FeishuConfig) {
   let larkBinary: { command: string; argsPrefix: string[] } | null = null;
   let userIdCache = '';
+  const cacheBinary = (command: string, argsPrefix: string[] = []) => (larkBinary = { command, argsPrefix });
 
   const resolveBinary = async (): Promise<{ command: string; argsPrefix: string[] } | null> => {
     if (larkBinary) return larkBinary;
     const feishu = getFeishu();
-    const configured = feishu.larkCliPath || process.env.LARK_CLI_BIN || process.env.LARK_CLI_PATH || '';
-    if (configured) return (larkBinary = { command: configured, argsPrefix: [] });
-    if (process.platform !== 'win32') return (larkBinary = { command: 'lark-cli', argsPrefix: [] });
+    const configured = feishu.larkCliPath || process.env.LARK_CLI_BIN || process.env.LARK_CLI_PATH || (process.platform !== 'win32' ? 'lark-cli' : '');
+    if (configured) return cacheBinary(configured);
     for (const target of ['lark-cli.exe', 'lark-cli.cmd', 'lark-cli']) {
       const found = await runProcess('where.exe', [target], { timeoutMs: 5000 });
       if (found.status !== 0) continue;
       for (const raw of found.stdout.split(/\r?\n/)) {
         const line = raw.trim();
         if (!line) continue;
-        if (/\.exe$/i.test(line)) return (larkBinary = { command: line, argsPrefix: [] });
+        if (/\.exe$/i.test(line)) return cacheBinary(line);
         if (/\.(?:cmd|bat)$/i.test(line)) {
           const dir = path.join(path.dirname(line), 'node_modules', '@larksuite', 'cli');
           const exe = path.join(dir, 'bin', 'lark-cli.exe'),
             js = path.join(dir, 'scripts', 'run.js');
-          if (await pathExists(exe)) return (larkBinary = { command: exe, argsPrefix: [] });
-          if (await pathExists(js)) return (larkBinary = { command: process.execPath, argsPrefix: [js] });
+          if (await pathExists(exe)) return cacheBinary(exe);
+          if (await pathExists(js)) return cacheBinary(process.execPath, [js]);
         }
-        if (await pathExists(line)) return (larkBinary = { command: line, argsPrefix: [] });
+        if (await pathExists(line)) return cacheBinary(line);
       }
     }
     return null;
@@ -48,8 +48,7 @@ export function createLarkGateway(getFeishu: () => FeishuConfig) {
 
   const resolveUserId = async (): Promise<string> => {
     const feishu = getFeishu();
-    if (feishu.userId) return feishu.userId;
-    if (userIdCache) return userIdCache;
+    if (feishu.userId || userIdCache) return feishu.userId || userIdCache;
     const result = await run(['auth', 'status', '--json']);
     if (result.status !== 0) throw new Error(`获取当前飞书用户失败：${larkCliError(result)}`);
     const parsed: any = parseJsonLoose(result.stdout),

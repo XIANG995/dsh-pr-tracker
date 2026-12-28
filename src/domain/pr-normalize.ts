@@ -1,6 +1,6 @@
 /** PR payload normalization into the tracker shape. */
 import { normalizePipelineHint, type PipelineHint } from './pipeline.js';
-import { deepFirst, field, isObject, prop, rec, str, type Obj } from './util.js';
+import { deepFirst, field, isObject, prop, rec, str } from './util.js';
 
 export interface NormalizedPr {
   title: string;
@@ -50,13 +50,7 @@ export function normalizePr(raw: unknown, repo: unknown, number: unknown): Norma
   const headSha = deepFirst(obj, ['head.sha', 'headSha', 'head_sha', 'sha']) ?? '',
     headRepoField = prop(prop(obj, 'head'), 'repo'),
     platformMergeable = prop(obj, 'mergeable') ?? prop(obj, 'platformMergeable');
-  const headRepoObj = isObject(headRepoField)
-    ? headRepoField
-    : isObject(prop(obj, 'sourceRepo'))
-      ? (prop(obj, 'sourceRepo') as Obj)
-      : isObject(prop(obj, 'source_repo'))
-        ? (prop(obj, 'source_repo') as Obj)
-        : null;
+  const headRepoObj = [headRepoField, prop(obj, 'sourceRepo'), prop(obj, 'source_repo')].find(isObject) ?? null;
   const normalizedHeadRepo = prop(obj, 'headRepo');
   let headRepo = String(
     field(headRepoObj, ['full_name', 'fullName', 'path_with_namespace', 'name_with_namespace', 'repoPath', 'repo_path']) ??

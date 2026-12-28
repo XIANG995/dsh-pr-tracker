@@ -1,37 +1,8 @@
-import {
-  apiResponseSchema,
-  type ApiData,
-  type Comment,
-  type Run,
-  type AnalysisItem,
-  type AgentSuggestion,
-  type Analysis,
-  type NotifyPart,
-  type Notify,
-  type Pr,
-  type PrSummary,
-  type Snapshot,
-  type PublicConfig,
-  type ModelGroup,
-  type ModelCatalog
-} from '../shared/contracts.js';
+import { apiResponseSchema, type ApiData, type Snapshot } from '../shared/contracts.js';
 
 export type {
-  ApiData,
-  Comment,
-  Run,
-  AnalysisItem,
-  AgentSuggestion,
-  Analysis,
-  NotifyPart,
-  Notify,
-  Pr,
-  PrSummary,
-  Snapshot,
-  PublicConfig,
-  ModelGroup,
-  ModelCatalog
-};
+  ApiData, Comment, Run, AnalysisItem, AgentSuggestion, Analysis, NotifyPart, Notify, Pr, PrSummary, Snapshot, PublicConfig, ModelGroup, ModelCatalog
+} from '../shared/contracts.js';
 
 export const API_BASE = '/pr-tracker/api';
 export type Translate = (key: string) => string;
@@ -57,6 +28,10 @@ export async function apiRequest(route: string, options: { method?: string; body
   const result = parsed.data;
   if (!response.ok && result.ok !== false) return { ...result, ok: false, error: result.error || `HTTP ${response.status}` };
   return result;
+}
+
+export function post(route: string, body: unknown = {}): Promise<ApiData> {
+  return apiRequest(route, { method: 'POST', body: JSON.stringify(body) });
 }
 
 export function errorMessage(err: unknown): string {
@@ -102,6 +77,7 @@ export function pipelineLabel(t: Translate, status?: string): string {
 }
 
 export function verdictLabel(t: Translate, verdict?: string): string {
+  if (verdict === 'resolved') return t('resolved');
   return t(`verdict.${['needs-fix', 'no-fix', 'uncertain', 'resolved', 'pending'].includes(verdict || '') ? verdict : 'pending'}`);
 }
 

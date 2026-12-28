@@ -125,44 +125,41 @@ export async function prepareFixWorktree(pr: Pr, repoPath: string, workspaceDir:
   const remotes = await findMatchingRemote(repoPath, pr);
   const worktrees = await listGitWorktrees(repoPath);
   const existing = worktrees.find(item => sameFsPath(item.path, dir));
+  const created = !existing;
+  let head: string,
+    branch = branchName,
+    newBranch = false,
+    usedLatest = !pr.headSha;
   if (existing) {
-    const head = await gitValue(dir, ['rev-parse', 'HEAD']),
-      actualBranch = await gitValue(dir, ['rev-parse', '--abbrev-ref', 'HEAD']);
-    return {
-      dir,
-      branch: actualBranch && actualBranch !== 'HEAD' ? actualBranch : branchName,
-      created: false,
-      reused: true,
-      newBranch: false,
-      stale: Boolean(pr.headSha && head && head !== String(pr.headSha)),
-      dirty: (await getWorktreeChanges(dir)).length > 0,
-      commit: head,
-      usedLatest: Boolean(!pr.headSha),
-      remote: remotes
-    };
-  }
-  if (await pathExists(dir)) throw new Error(`修复工作区路径已被占用但不是当前仓库的 worktree：${dir}`);
-  const resolved = await resolvePrCommit(repoPath, pr);
-  const branchOwner = worktrees.find(item => item.branch === branchName);
-  if (branchOwner) throw new Error(`本地修复分支 ${branchName} 已被其他工作区使用：${branchOwner.path}`);
-  const branchExists = (await gitRun(repoPath, ['show-ref', '--verify', '--quiet', `refs/heads/${branchName}`])).ok;
-  const added = branchExists ? await gitRun(repoPath, ['worktree', 'add', dir, branchName], 180000) : await gitRun(repoPath, ['worktree', 'add', '-b', branchName, dir, resolved.commit], 180000);
-  if (!added.ok) throw new Error(`无法创建修复工作区（${pr.branch || resolved.commit.slice(0, 12)}）：${clipError(added.error)}`);
-  const head = await gitValue(dir, ['rev-parse', 'HEAD']);
-  if (remotes && pr.branch) {
-    const fetched = await gitRun(repoPath, ['fetch', '--no-tags', remotes, `${pr.branch}:refs/remotes/${remotes}/${pr.branch}`], 120000);
-    if (fetched.ok) await gitRun(dir, ['branch', '--set-upstream-to', `${remotes}/${pr.branch}`]);
+    head = await gitValue(dir, ['rev-parse', 'HEAD']);
+    const actualBranch = await gitValue(dir, ['rev-parse', '--abbrev-ref', 'HEAD']);
+    branch = actualBranch && actualBranch !== 'HEAD' ? actualBranch : branchName;
+  } else {
+    if (await pathExists(dir)) throw new Error(`修复工作区路径已被占用但不是当前仓库的 worktree：${dir}`);
+    const resolved = await resolvePrCommit(repoPath, pr);
+    const branchOwner = worktrees.find(item => item.branch === branchName);
+    if (branchOwner) throw new Error(`本地修复分支 ${branchName} 已被其他工作区使用：${branchOwner.path}`);
+    const branchExists = (await gitRun(repoPath, ['show-ref', '--verify', '--quiet', `refs/heads/${branchName}`])).ok;
+    newBranch = !branchExists;
+    usedLatest = resolved.usedLatest;
+    const added = branchExists ? await gitRun(repoPath, ['worktree', 'add', dir, branchName], 180000) : await gitRun(repoPath, ['worktree', 'add', '-b', branchName, dir, resolved.commit], 180000);
+    if (!added.ok) throw new Error(`无法创建修复工作区（${pr.branch || resolved.commit.slice(0, 12)}）：${clipError(added.error)}`);
+    head = await gitValue(dir, ['rev-parse', 'HEAD']);
+    if (remotes && pr.branch) {
+      const fetched = await gitRun(repoPath, ['fetch', '--no-tags', remotes, `${pr.branch}:refs/remotes/${remotes}/${pr.branch}`], 120000);
+      if (fetched.ok) await gitRun(dir, ['branch', '--set-upstream-to', `${remotes}/${pr.branch}`]);
+    }
   }
   return {
     dir,
-    branch: branchName,
-    created: true,
-    reused: false,
-    newBranch: !branchExists,
+    branch,
+    created,
+    reused: !created,
+    newBranch,
     stale: Boolean(pr.headSha && head && head !== String(pr.headSha)),
     dirty: (await getWorktreeChanges(dir)).length > 0,
     commit: head,
-    usedLatest: resolved.usedLatest,
+    usedLatest,
     remote: remotes
   };
 }
@@ -270,16 +267,7 @@ export async function cleanupClosedWorktrees(pr: Pr, options: { deleteFixBranchO
   if (fix.worktreeDir || fix.branch) {
     const branchMode: FixBranchCleanup = pr.state === 'merged' ? (options.deleteFixBranchOnMerge === false ? 'keep' : 'force') : 'safe';
     const result = await cleanupFixWorktree(pr.repoPath, fix, branchMode);
-    if (result.removed) {
-      fix.worktreeDir = '';
-      fix.dirty = false;
-      fix.stale = false;
-    }
-    if (result.branchRemoved) {
-      fix.branch = '';
-      fix.branchBase = '';
-      fix.baseCommit = '';
-    }
+    applyFixCleanupResult(fix, result);
     if (result.kept) {
       fix.dirty = result.dirty;
       if (!result.warning) warnings.push(`修复工作区已保留：${fix.worktreeDir}`);
@@ -294,6 +282,19 @@ export async function cleanupClosedWorktrees(pr: Pr, options: { deleteFixBranchO
 
 export function clearCleanupWarningIfEmpty(pr: Pr): void {
   if (!pr.analysis?.worktreeDir && !pr.fix?.worktreeDir && !pr.fix?.branch) pr.cleanupWarning = '';
+}
+
+function applyFixCleanupResult(fix: NonNullable<Pr['fix']>, result: { removed: boolean; branchRemoved: boolean }, worktreeRemoved = result.removed): void {
+  if (worktreeRemoved) {
+    fix.worktreeDir = '';
+    fix.dirty = false;
+    fix.stale = false;
+  }
+  if (result.branchRemoved) {
+    fix.branch = '';
+    fix.branchBase = '';
+    fix.baseCommit = '';
+  }
 }
 
 export type LocalDeleteResult = {
@@ -367,16 +368,7 @@ export async function deleteLocalResources(
   if (!options.force && (changes.length > 0 || extraCommits > 0))
     return { ...base, ok: false, requiresConfirmation: true, branch, changedFiles: changes.length, extraCommits };
   const result = await cleanupFixWorktree(repoPath, fix, 'force', { force: true });
-  if (result.removed || (dir && !existing)) {
-    fix.worktreeDir = '';
-    fix.dirty = false;
-    fix.stale = false;
-  }
-  if (result.branchRemoved) {
-    fix.branch = '';
-    fix.branchBase = '';
-    fix.baseCommit = '';
-  }
+  applyFixCleanupResult(fix, result, result.removed || Boolean(dir && !existing));
   pr.fix = fix;
   if (result.warning)
     return { ...base, ok: false, branch, removedWorktree: result.removed, removedBranch: result.branchRemoved, changedFiles: changes.length, extraCommits, error: result.warning };

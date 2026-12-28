@@ -100,22 +100,29 @@ function normalizeVerdict(value: unknown): Verdict {
   if (/no[-_\s]?fix|无需|忽略/.test(text)) return 'no-fix';
   return 'uncertain';
 }
-function returnedAnalysisItems(raw: unknown): AnalysisItem[] {
-  const source = rec(raw),
-    rawItems = Array.isArray(source.items) ? source.items : arrOf(source.comments),
-    byId = new Map<string, AnalysisItem>();
-  for (const item of rawItems) {
-    if (!isObject(item)) continue;
-    const id = String(item.commentId ?? item.comment_id ?? item.id ?? '');
-    if (!id || byId.has(id)) continue;
-    byId.set(id, {
-      commentId: id,
-      verdict: normalizeVerdict(item.verdict ?? item.decision ?? item.result),
-      reason: String(item.reason ?? item.explanation ?? ''),
-      suggestion: String(item.suggestion ?? item.fix ?? '')
-    });
+function normalizeAnalysisItem(raw: unknown): AnalysisItem | null {
+  if (!isObject(raw)) return null;
+  const commentId = String(raw.commentId ?? raw.comment_id ?? raw.id ?? '');
+  if (!commentId) return null;
+  return {
+    commentId,
+    verdict: normalizeVerdict(raw.verdict ?? raw.decision ?? raw.result),
+    reason: String(raw.reason ?? raw.explanation ?? ''),
+    suggestion: String(raw.suggestion ?? raw.fix ?? '')
+  };
+}
+function uniqueItems<T extends AnalysisItem>(rawItems: unknown[], normalize: (raw: unknown) => T | null): T[] {
+  const byId = new Map<string, T>();
+  for (const rawItem of rawItems) {
+    const item = normalize(rawItem);
+    if (item && !byId.has(item.commentId)) byId.set(item.commentId, item);
   }
   return [...byId.values()];
+}
+function returnedAnalysisItems(raw: unknown): AnalysisItem[] {
+  const source = rec(raw);
+  const rawItems = Array.isArray(source.items) ? source.items : arrOf(source.comments);
+  return uniqueItems(rawItems, normalizeAnalysisItem);
 }
 export function normalizeAnalysis(raw: unknown, comments: unknown): NormalizedAnalysis {
   const source = rec(raw),
@@ -126,25 +133,17 @@ export function normalizeAnalysis(raw: unknown, comments: unknown): NormalizedAn
 }
 /** Normalize one stored/suggested item without inventing a placeholder for a missing agent result. */
 export function normalizeAgentSuggestion(raw: unknown): AgentSuggestion | null {
-  if (!isObject(raw)) return null;
-  const id = String(raw.commentId ?? raw.comment_id ?? raw.id ?? '');
-  if (!id) return null;
+  const item = normalizeAnalysisItem(raw);
+  if (!item) return null;
+  const source = rec(raw);
   return {
-    commentId: id,
-    verdict: normalizeVerdict(raw.verdict ?? raw.decision ?? raw.result),
-    reason: String(raw.reason ?? raw.explanation ?? ''),
-    suggestion: String(raw.suggestion ?? raw.fix ?? ''),
-    resolved: raw.resolved === true,
-    updatedAt: String(raw.updatedAt ?? raw.updated_at ?? '')
+    ...item,
+    resolved: source.resolved === true,
+    updatedAt: String(source.updatedAt ?? source.updated_at ?? '')
   };
 }
 function normalizedSuggestions(raw: unknown): AgentSuggestion[] {
-  const byId = new Map<string, AgentSuggestion>();
-  for (const item of arrOf(raw)) {
-    const normalized = normalizeAgentSuggestion(item);
-    if (normalized && !byId.has(normalized.commentId)) byId.set(normalized.commentId, normalized);
-  }
-  return [...byId.values()];
+  return uniqueItems(arrOf(raw), normalizeAgentSuggestion);
 }
 /**
  * Merge only comments the agent actually returned. Missing results and placeholder

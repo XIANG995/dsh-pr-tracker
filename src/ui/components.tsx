@@ -1,4 +1,4 @@
-import React, { type ReactNode } from 'react';
+import React, { type ButtonHTMLAttributes, type ReactNode } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { safeLinkUrl, type Comment, type Translate } from './api';
@@ -12,6 +12,14 @@ export function Banner({ kind, role, children }: { kind: 'warn' | 'error' | 'ok'
     <div className={`banner banner-${kind}`} role={role}>
       {children}
     </div>
+  );
+}
+
+export function ActionButton({ busy = false, busyChildren, children, type = 'button', ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { busy?: boolean; busyChildren?: ReactNode }) {
+  return (
+    <button type={type} {...props}>
+      {busy && busyChildren !== undefined ? busyChildren : children}
+    </button>
   );
 }
 

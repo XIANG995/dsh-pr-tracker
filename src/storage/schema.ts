@@ -213,16 +213,35 @@ export const NOTIFICATION_SPEC: TableSpec = {
   extras: true
 };
 
-export const CHILD_SPECS = {
-  fix: FIX_SPEC,
-  pipeline: PIPELINE_SPEC,
-  runs: RUN_SPEC,
-  comments: COMMENT_SPEC,
-  analysis: ANALYSIS_SPEC,
-  items: ANALYSIS_ITEM_SPEC,
-  suggestions: AGENT_SUGGESTION_SPEC,
-  notifications: NOTIFICATION_SPEC
-} as const;
+export function columnsOf(spec: TableSpec): string[] {
+  const auxiliaries = Object.keys(spec.auxiliaries ?? {});
+  const auxiliariesFirst = spec.primaryKey.length > 1;
+  return [...new Set([
+    ...spec.primaryKey,
+    ...(auxiliariesFirst ? auxiliaries : []),
+    ...Object.keys(spec.fields),
+    ...(auxiliariesFirst ? [] : auxiliaries),
+    ...(spec.extras ? ['extra_json'] : []),
+    'null_fields_json'
+  ])];
+}
+
+function ddlColumn(spec: TableSpec, name: string): string {
+  if (name === 'extra_json') return "extra_json TEXT NOT NULL DEFAULT '{}'";
+  if (name === 'null_fields_json') return "null_fields_json TEXT NOT NULL DEFAULT '[]'";
+  const kind = spec.fields[name] ?? spec.auxiliaries?.[name];
+  const type = name === 'ordinal' || name === 'position' || kind === 'bool' ? 'INTEGER' : kind === 'any' ? '' : 'TEXT';
+  const primary = spec.primaryKey.includes(name);
+  const constraint = primary ? (spec.primaryKey.length === 1 ? ' PRIMARY KEY' : ' NOT NULL') : spec.auxiliaries?.[name] ? ' NOT NULL' : '';
+  const reference = name === 'pr_key' ? ' REFERENCES tracker_prs(key) ON DELETE CASCADE' : '';
+  const defaultValue = spec.auxiliaries?.[name] === 'bool' ? ' DEFAULT 0' : '';
+  return `${name}${type ? ` ${type}` : ''}${constraint}${reference}${defaultValue}`;
+}
+
+function tableDdl(spec: TableSpec): string {
+  const primaryKey = spec.primaryKey.length > 1 ? `,\n    PRIMARY KEY (${spec.primaryKey.join(', ')})` : '';
+  return `  CREATE TABLE IF NOT EXISTS ${spec.name} (\n    ${columnsOf(spec).map(name => ddlColumn(spec, name)).join(',\n    ')}${primaryKey}\n  );`;
+}
 
 export const NORMALIZED_SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS ${META_TABLE} (
@@ -230,79 +249,13 @@ export const NORMALIZED_SCHEMA_SQL = `
     value TEXT NOT NULL
   );
 
-  CREATE TABLE IF NOT EXISTS tracker_prs (
-    key TEXT PRIMARY KEY,
-    repo TEXT, owner TEXT, repoName TEXT, number, url TEXT, title TEXT,
-    branch TEXT, base TEXT, state TEXT, author TEXT, headSha TEXT,
-    headRepo TEXT, headRepoUrl TEXT, headOwner TEXT, cwd TEXT, repoPath TEXT,
-    workspaceDir TEXT, createdAt TEXT, recordedAt TEXT, lastRefreshedAt TEXT,
-    error TEXT, pipelineHint TEXT, commentsPulledAt TEXT, commentsError TEXT,
-    cleanupWarning TEXT, worktreesCleanedAt TEXT, platformMergeable INTEGER,
-    position INTEGER NOT NULL,
-    hasPipelineRuns INTEGER NOT NULL DEFAULT 0,
-    hasComments INTEGER NOT NULL DEFAULT 0,
-    hasAnalysisItems INTEGER NOT NULL DEFAULT 0,
-    hasNotify INTEGER NOT NULL DEFAULT 0,
-    extra_json TEXT NOT NULL DEFAULT '{}',
-    null_fields_json TEXT NOT NULL DEFAULT '[]'
-  );
-
-  CREATE TABLE IF NOT EXISTS tracker_fixes (
-    pr_key TEXT PRIMARY KEY REFERENCES tracker_prs(key) ON DELETE CASCADE,
-    worktreeDir TEXT, branch TEXT, sourceBranch TEXT, sourceRepo TEXT,
-    remote TEXT, baseCommit TEXT, branchBase TEXT, sessionId TEXT,
-    startedAt TEXT, installMode TEXT, installCommand TEXT, installError TEXT,
-    stale INTEGER, dirty INTEGER, reusedWorktree INTEGER, usedLatest INTEGER,
-    extra_json TEXT NOT NULL DEFAULT '{}',
-    null_fields_json TEXT NOT NULL DEFAULT '[]'
-  );
-
-  CREATE TABLE IF NOT EXISTS tracker_pipelines (
-    pr_key TEXT PRIMARY KEY REFERENCES tracker_prs(key) ON DELETE CASCADE,
-    status TEXT, updatedAt TEXT, error TEXT,
-    extra_json TEXT NOT NULL DEFAULT '{}',
-    null_fields_json TEXT NOT NULL DEFAULT '[]'
-  );
-
-  CREATE TABLE IF NOT EXISTS tracker_pipeline_runs (
-    pr_key TEXT NOT NULL REFERENCES tracker_prs(key) ON DELETE CASCADE,
-    ordinal INTEGER NOT NULL,
-    id, runNumber, name TEXT, status TEXT, rawStatus TEXT, url TEXT,
-    createdAt TEXT, updatedAt TEXT, event TEXT, branch TEXT, headSha TEXT,
-    extra_json TEXT NOT NULL DEFAULT '{}',
-    null_fields_json TEXT NOT NULL DEFAULT '[]',
-    PRIMARY KEY (pr_key, ordinal)
-  );
-
-  CREATE TABLE IF NOT EXISTS tracker_comments (
-    pr_key TEXT NOT NULL REFERENCES tracker_prs(key) ON DELETE CASCADE,
-    ordinal INTEGER NOT NULL,
-    id, author TEXT, body TEXT, path TEXT, line, createdAt TEXT, url TEXT,
-    type TEXT, resolved INTEGER, severity TEXT, suggestion TEXT,
-    isAi INTEGER, isReview INTEGER, decision TEXT, manualDecision INTEGER,
-    isNew INTEGER, fileUrl TEXT, diffPosition TEXT, discussionOnly INTEGER,
-    extra_json TEXT NOT NULL DEFAULT '{}',
-    null_fields_json TEXT NOT NULL DEFAULT '[]',
-    PRIMARY KEY (pr_key, ordinal)
-  );
-
-  CREATE TABLE IF NOT EXISTS tracker_analysis (
-    pr_key TEXT PRIMARY KEY REFERENCES tracker_prs(key) ON DELETE CASCADE,
-    status TEXT, fingerprint TEXT, summary TEXT, sessionId TEXT,
-    startedAt TEXT, finishedAt TEXT, error TEXT, worktreeDir TEXT,
-    sourceCommit TEXT, usedLatest INTEGER, stale INTEGER,
-    autoAnalyzed INTEGER, extra_json TEXT NOT NULL DEFAULT '{}',
-    null_fields_json TEXT NOT NULL DEFAULT '[]'
-  );
-
-  CREATE TABLE IF NOT EXISTS tracker_analysis_items (
-    pr_key TEXT NOT NULL REFERENCES tracker_prs(key) ON DELETE CASCADE,
-    ordinal INTEGER NOT NULL,
-    commentId, verdict TEXT, reason TEXT, suggestion TEXT,
-    extra_json TEXT NOT NULL DEFAULT '{}',
-    null_fields_json TEXT NOT NULL DEFAULT '[]',
-    PRIMARY KEY (pr_key, ordinal)
-  );
+  ${tableDdl(PR_SPEC)}
+  ${tableDdl(FIX_SPEC)}
+  ${tableDdl(PIPELINE_SPEC)}
+  ${tableDdl(RUN_SPEC)}
+  ${tableDdl(COMMENT_SPEC)}
+  ${tableDdl(ANALYSIS_SPEC)}
+  ${tableDdl(ANALYSIS_ITEM_SPEC)}
 
   CREATE TABLE IF NOT EXISTS tracker_analysis_runs (
     run_id TEXT PRIMARY KEY,
@@ -331,25 +284,8 @@ export const NORMALIZED_SCHEMA_SQL = `
     PRIMARY KEY (run_id, ordinal)
   );
 
-  CREATE TABLE IF NOT EXISTS tracker_agent_suggestions (
-    pr_key TEXT NOT NULL REFERENCES tracker_prs(key) ON DELETE CASCADE,
-    commentId TEXT NOT NULL,
-    verdict TEXT, reason TEXT, suggestion TEXT, resolved INTEGER, updatedAt TEXT,
-    extra_json TEXT NOT NULL DEFAULT '{}',
-    null_fields_json TEXT NOT NULL DEFAULT '[]',
-    PRIMARY KEY (pr_key, commentId)
-  );
-
-  CREATE TABLE IF NOT EXISTS tracker_notifications (
-    pr_key TEXT NOT NULL REFERENCES tracker_prs(key) ON DELETE CASCADE,
-    kind TEXT NOT NULL,
-    ordinal INTEGER NOT NULL,
-    fingerprint TEXT, sentAt TEXT, messageId TEXT, chatId TEXT, error TEXT,
-    lastAttemptAt TEXT,
-    extra_json TEXT NOT NULL DEFAULT '{}',
-    null_fields_json TEXT NOT NULL DEFAULT '[]',
-    PRIMARY KEY (pr_key, kind)
-  );
+  ${tableDdl(AGENT_SUGGESTION_SPEC)}
+  ${tableDdl(NOTIFICATION_SPEC)}
 
   CREATE INDEX IF NOT EXISTS idx_tracker_prs_branch ON tracker_prs(repo, branch);
   CREATE INDEX IF NOT EXISTS idx_tracker_prs_state ON tracker_prs(state);
@@ -360,10 +296,6 @@ export const NORMALIZED_SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS idx_tracker_agent_suggestions_resolved ON tracker_agent_suggestions(pr_key, resolved);
   CREATE INDEX IF NOT EXISTS idx_tracker_notifications_kind ON tracker_notifications(kind);
 `;
-
-export function columnsOf(spec: TableSpec): string[] {
-  return [...new Set([...spec.primaryKey, ...Object.keys(spec.fields), ...Object.keys(spec.auxiliaries ?? {}), ...(spec.extras ? ['extra_json'] : []), 'null_fields_json'])];
-}
 
 const isAbsent = (value: unknown): boolean => value === undefined || value === null;
 
@@ -389,16 +321,11 @@ function decode(value: unknown, kind: ColumnKind): unknown {
 export function makeRow(source: Entity, spec: TableSpec, known: ReadonlySet<string>): Entity {
   const row: Entity = {};
   const nullFields: string[] = [];
-  for (const [name, kind] of Object.entries(spec.fields)) {
+  for (const [name, kind] of [...Object.entries(spec.fields), ...Object.entries(spec.auxiliaries ?? {})]) {
+    if (!(name in spec.fields) && !(name in source)) continue;
     const value = source[name];
     if (value === null) nullFields.push(name);
     row[name] = encode(value, kind);
-  }
-  for (const [name, kind] of Object.entries(spec.auxiliaries ?? {})) {
-    if (name in source) {
-      if (source[name] === null) nullFields.push(name);
-      row[name] = encode(source[name], kind);
-    }
   }
   if (spec.extras) {
     const extra: Entity = {};
@@ -409,19 +336,22 @@ export function makeRow(source: Entity, spec: TableSpec, known: ReadonlySet<stri
   return row;
 }
 
+function parseJsonText(value: unknown, spec: TableSpec, column: string, typeError: string): unknown {
+  if (typeof value !== 'string') throw new TypeError(typeError);
+  try {
+    return JSON.parse(value);
+  } catch {
+    throw new Error(`${spec.name}.${column} contains invalid JSON`);
+  }
+}
+
 /** Rebuild one entity, including only columns that were present. */
 export function restoreRow(row: Entity, spec: TableSpec, overrides: Entity = {}): Entity {
   const result: Entity = {};
   const explicitNulls = new Set<string>();
   const marker = row.null_fields_json;
   if (marker !== null && marker !== undefined) {
-    if (typeof marker !== 'string') throw new TypeError(`${spec.name}.null_fields_json must contain JSON text`);
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(marker);
-    } catch {
-      throw new Error(`${spec.name}.null_fields_json contains invalid JSON`);
-    }
+    const parsed = parseJsonText(marker, spec, 'null_fields_json', `${spec.name}.null_fields_json must contain JSON text`);
     if (!Array.isArray(parsed) || parsed.some(name => typeof name !== 'string')) {
       throw new TypeError(`${spec.name}.null_fields_json must contain an array of column names`);
     }
@@ -434,13 +364,7 @@ export function restoreRow(row: Entity, spec: TableSpec, overrides: Entity = {})
   }
   if (spec.extras) {
     const text = row.extra_json;
-    if (typeof text !== 'string') throw new TypeError(`${spec.name}.extra_json is missing`);
-    let extra: unknown;
-    try {
-      extra = JSON.parse(text);
-    } catch {
-      throw new Error(`${spec.name}.extra_json contains invalid JSON`);
-    }
+    const extra = parseJsonText(text, spec, 'extra_json', `${spec.name}.extra_json is missing`);
     if (!extra || typeof extra !== 'object' || Array.isArray(extra)) throw new TypeError(`${spec.name}.extra_json must be an object`);
     for (const [name, value] of Object.entries(extra as Entity)) {
       if (!(name in spec.fields) && value !== undefined) result[name] = value;

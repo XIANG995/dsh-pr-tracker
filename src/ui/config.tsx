@@ -5,8 +5,9 @@ import { zodResolver } from '@hookform/resolvers/zod';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { DateInput, DateSegment, TimeField } from 'react-aria-components';
 import { z } from 'zod';
-import { apiRequest, EMPTY_SNAPSHOT, errorMessage, mergeSnapshot, type ApiData, type ModelCatalog, type ModelGroup, type PublicConfig, type Snapshot, type Translate } from './api';
-import { Banner } from './components';
+import { apiRequest, EMPTY_SNAPSHOT, errorMessage, mergeSnapshot, post, type ApiData, type ModelCatalog, type ModelGroup, type PublicConfig, type Snapshot, type Translate } from './api';
+import { ActionButton, Banner } from './components';
+import { STATE_KEY } from './pr/keys';
 
 const installOptions = ['on-demand', 'before-fix', 'never'] as const;
 const pollWindowTimePattern = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
@@ -110,10 +111,8 @@ export function ConfigModal({
       if (!data.ok) throw new Error(data.error || t('error.configLoad'));
       return data;
     },
-    retry: false,
     staleTime: 0,
-    gcTime: 0,
-    refetchOnWindowFocus: false
+    gcTime: 0
   });
   const modelsQuery = useQuery<ModelCatalog>({
     queryKey: ['pr-tracker', 'models'],
@@ -121,10 +120,8 @@ export function ConfigModal({
       if (typeof loadModelCatalog !== 'function') throw new Error(t('configModelLoadError'));
       return await loadModelCatalog();
     },
-    retry: false,
     staleTime: 0,
-    gcTime: 0,
-    refetchOnWindowFocus: false
+    gcTime: 0
   });
   const { control, register, handleSubmit, reset, watch } = useForm<ConfigFormValues>({
     resolver: zodResolver(configSchema),
@@ -135,23 +132,20 @@ export function ConfigModal({
   }, [configQuery.data, configQuery.dataUpdatedAt, reset]);
   const saveMutation = useMutation({
     mutationFn: (values: ConfigFormValues) =>
-      apiRequest('/config', {
-        method: 'POST',
-        body: JSON.stringify({
-          localRepoRoot: values.localRepoRoot.trim(),
-          localPathTemplates: values.localPathTemplates
-            .split(/\r?\n/)
-            .map(line => line.trim())
-            .filter(Boolean),
-          pollIntervalSeconds: values.pollIntervalSeconds,
-          pollWindowStart: values.pollWindowStart,
-          pollWindowEnd: values.pollWindowEnd,
-          autoAnalysis: Boolean(values.autoAnalysis),
-          deleteFixBranchOnMerge: Boolean(values.deleteFixBranchOnMerge),
-          analysisTimeoutSeconds: values.analysisTimeoutSeconds,
-          analysisModel: String(values.analysisModel || '').trim() || null,
-          installDependencies: String(values.installDependencies || 'on-demand')
-        })
+      post('/config', {
+        localRepoRoot: values.localRepoRoot.trim(),
+        localPathTemplates: values.localPathTemplates
+          .split(/\r?\n/)
+          .map(line => line.trim())
+          .filter(Boolean),
+        pollIntervalSeconds: values.pollIntervalSeconds,
+        pollWindowStart: values.pollWindowStart,
+        pollWindowEnd: values.pollWindowEnd,
+        autoAnalysis: Boolean(values.autoAnalysis),
+        deleteFixBranchOnMerge: Boolean(values.deleteFixBranchOnMerge),
+        analysisTimeoutSeconds: values.analysisTimeoutSeconds,
+        analysisModel: String(values.analysisModel || '').trim() || null,
+        installDependencies: String(values.installDependencies || 'on-demand')
       })
   });
   const loading = configQuery.isPending || modelsQuery.isPending;
@@ -186,7 +180,7 @@ export function ConfigModal({
       setSaveError('');
       try {
         const data = await saveMutation.mutateAsync(values);
-        if (data.state) queryClient.setQueryData<Snapshot>(['pr-tracker', 'state'], old => (old ? mergeSnapshot(old, data.state) : mergeSnapshot(EMPTY_SNAPSHOT, data.state)));
+        if (data.state) queryClient.setQueryData<Snapshot>(STATE_KEY, old => mergeSnapshot(old ?? EMPTY_SNAPSHOT, data.state));
         if (data.ok) {
           onClose();
           await onSaved();
@@ -288,16 +282,9 @@ export function ConfigModal({
           <button type="button" className="btn" disabled={busy} onClick={onClose}>
             {t('configCancel')}
           </button>
-          <button
-            type="button"
-            className="btnPrimary"
-            disabled={busy || loading}
-            onClick={() => {
-              void save();
-            }}
-          >
-            {busy ? t('configSaving') : t('configSave')}
-          </button>
+          <ActionButton className="btnPrimary" busy={busy} busyChildren={t('configSaving')} disabled={busy || loading} onClick={() => void save()}>
+            {t('configSave')}
+          </ActionButton>
         </div>
       </div>
     </div>

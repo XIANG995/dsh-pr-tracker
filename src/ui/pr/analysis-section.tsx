@@ -1,6 +1,6 @@
 import React from 'react';
 import { formatTime, verdictLabel, verdictTone, type Analysis, type Pr, type Translate } from '../api.js';
-import { Badge, Banner, CommentLocation, Markdown } from '../components.js';
+import { ActionButton, Badge, Banner, CommentLocation, Markdown } from '../components.js';
 import { commentExcerpt } from './helpers.js';
 
 export function AnalysisSection({
@@ -41,16 +41,9 @@ export function AnalysisSection({
         </div>
         <div className="analysisHeadActions">
           {analysis.finishedAt ? <span className="meta">{`${t('analyzeFinished')}: ${formatTime(analysis.finishedAt)}`}</span> : null}
-          <button
-            type="button"
-            className="btn"
-            disabled={Boolean(busy) || analysis.status === 'running' || !configured}
-            onClick={() => {
-              void analyze();
-            }}
-          >
-            {busy === 'analyze' ? t('analyzeBusy') : t('analyze')}
-          </button>
+          <ActionButton className="btn" busy={busy === 'analyze'} busyChildren={t('analyzeBusy')} disabled={Boolean(busy) || analysis.status === 'running' || !configured} onClick={() => void analyze()}>
+            {t('analyze')}
+          </ActionButton>
         </div>
       </div>
       <div className="muted">{t('analysisNote')}</div>
